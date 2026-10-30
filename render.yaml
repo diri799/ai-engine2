@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: forex-ai-engine
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: ENV
+        value: production
+      - key: LOG_LEVEL
+        value: info
+      - key: ARTIFACT_DIR
+        value: artifacts
+      # Must match AI_ENGINE_SERVICE_TOKEN in the backend. Entered in the
+      # Render dashboard, never committed.
+      - key: SERVICE_TOKEN
+        sync: false
+      - key: MAX_CANDLES_PER_TIMEFRAME
+        value: 5000
+      - key: MAX_REQUEST_BYTES
+        value: 4000000
+      - key: DATA_STALE_AFTER_MINUTES
+        value: 90
