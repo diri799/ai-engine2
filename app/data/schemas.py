@@ -1,0 +1,310 @@
+"""Pydantic models for the analysis contract shared with the Node backend.
+
+Field names are camelCase to match ``shared/contracts`` exactly. Every price
+crosses this boundary as a decimal string; conversions to float happen only
+inside the analysis code, never at the boundary.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import Enum
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
+
+DecimalStr = Annotated[str, Field(pattern=r"^-?\d+(\.\d+)?$")]
+
+
+class Timeframe(str, Enum):
+    M5 = "5m"
+    M15 = "15m"
+    H1 = "1h"
+    H4 = "4h"
+    D1 = "1d"
+
+
+class Direction(str, Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class SetupType(str, Enum):
+    BOS_CONTINUATION = "bos_continuation"
+    CHOCH_REVERSAL = "choch_reversal"
+    LIQUIDITY_SWEEP_REVERSAL = "liquidity_sweep_reversal"
+    ORDER_BLOCK_REACTION = "order_block_reaction"
+    FVG_RETRACEMENT = "fvg_retracement"
+
+
+class MarketRegime(str, Enum):
+    TRENDING_UP = "trending_up"
+    TRENDING_DOWN = "trending_down"
+    RANGING = "ranging"
+    VOLATILE = "volatile"
+    UNKNOWN = "unknown"
+
+
+class EvidenceKind(str, Enum):
+    SWING_HIGH = "swing_high"
+    SWING_LOW = "swing_low"
+    BOS = "bos"
+    CHOCH = "choch"
+    MSS = "mss"
+    LIQUIDITY_SWEEP = "liquidity_sweep"
+    FVG = "fvg"
+    ORDER_BLOCK = "order_block"
+    PREMIUM_DISCOUNT = "premium_discount"
+    INDICATOR = "indicator"
+    SESSION = "session"
+
+
+class Bias(str, Enum):
+    BULLISH = "bullish"
+    BEARISH = "bearish"
+    NEUTRAL = "neutral"
+
+
+class MarketCandle(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    time: datetime
+    open: DecimalStr
+    high: DecimalStr
+    low: DecimalStr
+    close: DecimalStr
+    volume: DecimalStr | None = None
+    complete: bool = True
+
+    @field_validator("time")
+    @classmethod
+    def _aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+
+class StrategyConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    version: str = Field(min_length=1, max_length=100)
+    minRewardRisk: float = Field(ge=0.5, le=20)
+    minSetupScore: float = Field(ge=0, le=100)
+    expiryMinutes: int = Field(ge=5, le=10080)
+    maxSpreadPips: float = Field(ge=0, le=100)
+    setupTypes: list[SetupType]
+    minProbability: float | None = Field(default=None, ge=0, le=1)
+
+
+class AnalysisContext(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    spreadPips: DecimalStr | None = None
+
+
+class AnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    schemaVersion: str
+    requestId: str = Field(min_length=1, max_length=120)
+    pair: str = Field(pattern=r"^[A-Z]{3}/[A-Z]{3}$")
+    timeframe: Timeframe
+    asOf: datetime
+    candles: dict[str, list[MarketCandle]]
+    strategy: StrategyConfig
+    context: AnalysisContext = Field(default_factory=AnalysisContext)
+
+    @field_validator("asOf")
+    @classmethod
+    def _aware(cls, value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+
+
+# ---------------------------------------------------------------------------
+# Response models
+# ---------------------------------------------------------------------------
+
+
+class IndicatorSnapshot(BaseModel):
+    ema20: DecimalStr | None
+    ema50: DecimalStr | None
+    ema200: DecimalStr | None
+    rsi14: float | None
+    macd: dict[Literal["line", "signal", "histogram"], float | None]
+    atr14: DecimalStr | None
+    atrPips: float | None
+    volatilityPct: float | None
+    session: str | None
+
+
+class Evidence(BaseModel):
+    kind: EvidenceKind
+    label: str
+    description: str
+    confirmed: bool
+    occurredAt: datetime | None = None
+    priceLow: DecimalStr | None = None
+    priceHigh: DecimalStr | None = None
+    meta: dict[str, object] | None = None
+
+    @model_serializer(mode="wrap")
+    def _drop_unset(self, handler):  # type: ignore[no-untyped-def]
+        # Optional evidence fields are omitted rather than sent as null: the
+        # shared contract marks them optional and the backend rejects null.
+        data = handler(self)
+        return {key: value for key, value in data.items() if value is not None}
+
+
+class SignalProbability(BaseModel):
+    value: float = Field(ge=0, le=1)
+    calibrated: Literal[True] = True
+    modelVersion: str
+    horizonMinutes: int = Field(gt=0)
+
+
+class HtfContext(BaseModel):
+    timeframe: Timeframe
+    bias: str
+    notes: str
+
+
+class SignalPayload(BaseModel):
+    dedupeKey: str = Field(min_length=8)
+    pair: str
+    timeframe: Timeframe
+    direction: Direction
+    setupType: SetupType
+    entryType: Literal["market", "limit"]
+    entryCondition: str
+    entryPrice: DecimalStr | None
+    entryZone: dict[Literal["low", "high"], DecimalStr]
+    stopLoss: DecimalStr
+    takeProfits: list[DecimalStr] = Field(min_length=1)
+    rewardRisk: DecimalStr
+    invalidation: list[str] = Field(min_length=1)
+    expiresAt: datetime
+    dataTimestamp: datetime
+    htfContext: list[HtfContext]
+    evidence: list[Evidence] = Field(min_length=1)
+    indicators: IndicatorSnapshot
+    regime: MarketRegime
+    probability: SignalProbability | None = None
+    reasons: list[str]
+    warnings: list[str]
+    strategyVersion: str
+    modelVersion: str | None = None
+
+
+class DataGap(BaseModel):
+    timeframe: Timeframe
+    from_: datetime = Field(alias="from")
+    to: datetime
+    missingCandles: int
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class DataQuality(BaseModel):
+    fresh: bool
+    lastCandleTime: datetime | None
+    candleCounts: dict[str, int]
+    gaps: list[dict[str, object]]
+    warnings: list[str]
+
+
+class RegimeAssessment(BaseModel):
+    label: MarketRegime
+    confidence: float | None
+    reasons: list[str]
+
+
+class StructureSummary(BaseModel):
+    htfBias: Bias
+    summary: str
+    events: list[dict[str, object]]
+
+
+class CandidateOut(BaseModel):
+    id: str
+    setupType: SetupType
+    direction: Direction
+    eligible: bool
+    score: float
+    reasons: list[str]
+    rejections: list[str]
+
+
+class Timings(BaseModel):
+    total: float
+    features: float
+    smc: float
+    model: float
+
+
+class AnalysisResponse(BaseModel):
+    schemaVersion: str
+    requestId: str
+    pair: str
+    timeframe: Timeframe
+    asOf: datetime
+    strategyVersion: str
+    featureSchemaVersion: str
+    dataQuality: DataQuality
+    marketRegime: RegimeAssessment
+    structure: StructureSummary
+    indicators: IndicatorSnapshot
+    candidates: list[CandidateOut]
+    signal: SignalPayload | None
+    noSetupReason: str | None
+    timingsMs: Timings
+
+
+class ModelEvaluation(BaseModel):
+    kind: Literal["WALK_FORWARD", "OUT_OF_SAMPLE", "BASELINE", "FORWARD"]
+    windowStart: str | None
+    windowEnd: str | None
+    sampleSize: int
+    metrics: dict[str, float | str | None]
+
+
+class ModelArtifactInfo(BaseModel):
+    version: str
+    algorithm: str
+    featureSchemaVersion: str
+    artifactPath: str
+    trainedAt: str
+    trainingWindowStart: str | None
+    trainingWindowEnd: str | None
+    sampleCount: int | None
+    metrics: dict[str, float | str | None]
+    datasetVersion: str | None = None
+    evaluations: list[ModelEvaluation] = Field(default_factory=list)
+
+
+class DatasetInfo(BaseModel):
+    version: str
+    path: str
+    sampleCount: int
+    pairCount: int
+    windowStart: str | None
+    windowEnd: str | None
+    featureSchemaVersion: str
+    labelDefinition: str
+    checksum: str
+    createdAt: str
+
+
+class ModelRegistryResponse(BaseModel):
+    activeVersion: str | None
+    models: list[ModelArtifactInfo]
+    datasets: list[DatasetInfo] = Field(default_factory=list)
+
+
+class HealthResponse(BaseModel):
+    status: str
+    service: str
+    version: str
+    activeModel: str | None
+    uptimeSeconds: float

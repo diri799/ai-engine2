@@ -1,0 +1,79 @@
+"""Authenticated analysis and registry endpoints.
+
+Every route here requires the shared service token. There is deliberately no
+public training endpoint and no ability to change live analysis behaviour
+from an unauthenticated caller.
+"""
+
+from __future__ import annotations
+
+import hmac
+import logging
+
+from fastapi import APIRouter, Depends, Header, HTTPException
+
+from app.config import get_settings
+from app.data.schemas import AnalysisRequest, AnalysisResponse, ModelRegistryResponse
+from app.data.validation import DataValidationError
+from app.models import registry
+from app.models.inference import model_service
+from app.strategies.pipeline import run_analysis
+
+logger = logging.getLogger(__name__)
+router = APIRouter()
+
+
+def require_service_token(x_service_token: str | None = Header(default=None)) -> None:
+    expected = get_settings().service_token
+    if not expected:
+        raise HTTPException(status_code=503, detail="Service token is not configured")
+    if not x_service_token or not hmac.compare_digest(x_service_token, expected):
+        raise HTTPException(status_code=401, detail="Invalid service token")
+
+
+@router.post(
+    "/analyze",
+    response_model=AnalysisResponse,
+    dependencies=[Depends(require_service_token)],
+    tags=["analysis"],
+)
+def analyze(request: AnalysisRequest) -> AnalysisResponse:
+    try:
+        return run_analysis(request)
+    except DataValidationError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001 - never leak internals to the caller
+        logger.exception("analysis failed for %s %s", request.pair, request.timeframe)
+        raise HTTPException(status_code=500, detail="Analysis failed") from None
+
+
+@router.get(
+    "/internal/models",
+    response_model=ModelRegistryResponse,
+    dependencies=[Depends(require_service_token)],
+    tags=["models"],
+)
+def list_models() -> ModelRegistryResponse:
+    return ModelRegistryResponse(**registry.snapshot())
+
+
+@router.post(
+    "/internal/models/{version}/activate",
+    dependencies=[Depends(require_service_token)],
+    tags=["models"],
+)
+def activate_model(version: str) -> dict[str, str | None]:
+    if registry.find_model(version) is None:
+        raise HTTPException(status_code=404, detail=f"Unknown model version {version}")
+    try:
+        active = model_service.activate(version)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if active is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Model {version} could not be activated: {model_service.error}",
+        )
+    return {"activeVersion": active}

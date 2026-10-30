@@ -1,0 +1,875 @@
+{
+  "activeVersion": null,
+  "datasets": [
+    {
+      "checksum": "b79bf54445d2b8363ff9d52a419f5bdff4beb79ae9917ef11885de738c63a6a5",
+      "createdAt": "2026-10-28T06:13:23.839266+00:00",
+      "featureSchemaVersion": "features-v1",
+      "labelDefinition": "1 = first target reached before stop within horizon bars after entry; 0 = stop first, or neither barrier within the horizon; ambiguous same-bar barrier touches are excluded. Limit entries fill at the near zone edge; market entries at the signal close. No costs modelled.",
+      "pairCount": 3,
+      "path": "datasets/ds-20261028061323.csv.gz",
+      "sampleCount": 1876,
+      "version": "ds-20261028061323",
+      "windowEnd": "2026-10-27T13:00:00+00:00",
+      "windowStart": "2024-12-13T00:00:00+00:00"
+    },
+    {
+      "checksum": "5151a605c617590265e38f9ef2bd3ea2b44abe3f7b4087c51a9ab650ece4895d",
+      "createdAt": "2026-10-29T14:27:36.990500+00:00",
+      "featureSchemaVersion": "features-v1",
+      "labelDefinition": "1 = first target reached before stop within horizon bars after entry; 0 = stop first, or neither barrier within the horizon; ambiguous same-bar barrier touches are excluded. Limit entries fill at the near zone edge; market entries at the signal close. No costs modelled.",
+      "pairCount": 3,
+      "path": "datasets/ds-20261029142736.csv.gz",
+      "sampleCount": 2460,
+      "version": "ds-20261029142736",
+      "windowEnd": "2026-10-27T13:00:00+00:00",
+      "windowStart": "2024-12-13T00:00:00+00:00"
+    }
+  ],
+  "models": [
+    {
+      "algorithm": "gradient_boosting",
+      "artifactPath": "models/model-20261028061442.joblib",
+      "datasetVersion": "ds-20261028061323",
+      "evaluations": [
+        {
+          "kind": "OUT_OF_SAMPLE",
+          "metrics": {
+            "accuracy": 0.7756,
+            "baseRate": 0.2244,
+            "brier": 0.1811,
+            "f1": 0.0,
+            "logLoss": 0.8023,
+            "positives": 79,
+            "precision": 0.0,
+            "recall": 0.0,
+            "rocAuc": 0.5158,
+            "samples": 352,
+            "threshold": 0.5
+          },
+          "sampleSize": 352,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-16T21:00:00+00:00"
+        },
+        {
+          "kind": "BASELINE",
+          "metrics": {
+            "accuracy": 0.5795,
+            "baseRate": 0.2244,
+            "brier": 0.2295,
+            "f1": 0.3451,
+            "logLoss": 0.6485,
+            "positives": 79,
+            "precision": 0.2653,
+            "recall": 0.4937,
+            "rocAuc": 0.5947,
+            "samples": 352,
+            "threshold": 0.5
+          },
+          "sampleSize": 352,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-16T21:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.6624,
+            "baseRate": 0.2308,
+            "brier": 0.2227,
+            "f1": 0.2617,
+            "logLoss": 0.6597,
+            "positives": 54,
+            "precision": 0.2642,
+            "recall": 0.2593,
+            "rocAuc": 0.5603,
+            "samples": 234,
+            "threshold": 0.5
+          },
+          "sampleSize": 234,
+          "windowEnd": "2026-10-08T04:00:00+00:00",
+          "windowStart": "2026-09-17T13:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.7308,
+            "baseRate": 0.1966,
+            "brier": 0.1813,
+            "f1": 0.16,
+            "logLoss": 0.5407,
+            "positives": 46,
+            "precision": 0.2069,
+            "recall": 0.1304,
+            "rocAuc": 0.5841,
+            "samples": 234,
+            "threshold": 0.5
+          },
+          "sampleSize": 234,
+          "windowEnd": "2026-10-14T13:00:00+00:00",
+          "windowStart": "2026-10-08T04:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.765,
+            "baseRate": 0.2222,
+            "brier": 0.1665,
+            "f1": 0.1538,
+            "logLoss": 0.5027,
+            "positives": 52,
+            "precision": 0.3846,
+            "recall": 0.0962,
+            "rocAuc": 0.6685,
+            "samples": 234,
+            "threshold": 0.5
+          },
+          "sampleSize": 234,
+          "windowEnd": "2026-10-20T05:00:00+00:00",
+          "windowStart": "2026-10-14T13:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.7436,
+            "baseRate": 0.2564,
+            "brier": 0.2015,
+            "f1": 0.1176,
+            "logLoss": 0.6187,
+            "positives": 60,
+            "precision": 0.5,
+            "recall": 0.0667,
+            "rocAuc": 0.5594,
+            "samples": 234,
+            "threshold": 0.5
+          },
+          "sampleSize": 234,
+          "windowEnd": "2026-10-27T09:00:00+00:00",
+          "windowStart": "2026-10-20T05:00:00+00:00"
+        }
+      ],
+      "featureSchemaVersion": "features-v1",
+      "metrics": {
+        "accuracy": 0.7756,
+        "baseRate": 0.2244,
+        "baselineAuc": 0.5947,
+        "brier": 0.1811,
+        "calibrationMethod": "isotonic",
+        "expectedCalibrationError": 0.0829,
+        "f1": 0.0,
+        "horizonBars": 12,
+        "logLoss": 0.8023,
+        "positives": 79,
+        "precision": 0.0,
+        "recall": 0.0,
+        "rocAuc": 0.5158,
+        "samples": 352,
+        "testSamples": 352,
+        "threshold": 0.5,
+        "trainSamples": 1219,
+        "validationSamples": 281,
+        "walkForwardAuc": 0.5931
+      },
+      "promotionGates": {
+        "all": false,
+        "auc": false,
+        "beatsActive": true,
+        "beatsBaseline": false,
+        "brier": true,
+        "calibration": true,
+        "enoughSamples": true,
+        "walkForward": true
+      },
+      "sampleCount": 1876,
+      "timeframes": [
+        "1d",
+        "1h",
+        "4h"
+      ],
+      "trainedAt": "2026-10-28T06:14:42.149397+00:00",
+      "trainingWindowEnd": "2026-10-16T17:00:00+00:00",
+      "trainingWindowStart": "2024-12-13T00:00:00+00:00",
+      "version": "model-20261028061442"
+    },
+    {
+      "algorithm": "random_forest",
+      "artifactPath": "models/model-20261029143100.joblib",
+      "datasetVersion": "ds-20261029142736",
+      "evaluations": [
+        {
+          "kind": "OUT_OF_SAMPLE",
+          "metrics": {
+            "accuracy": 0.748,
+            "baseRate": 0.2379,
+            "brier": 0.1856,
+            "f1": 0.031,
+            "logLoss": 0.7149,
+            "positives": 118,
+            "precision": 0.1818,
+            "recall": 0.0169,
+            "rocAuc": 0.6052,
+            "samples": 496,
+            "threshold": 0.5
+          },
+          "sampleSize": 496,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-14T17:00:00+00:00"
+        },
+        {
+          "kind": "BASELINE",
+          "metrics": {
+            "accuracy": 0.5766,
+            "baseRate": 0.2379,
+            "brier": 0.23,
+            "f1": 0.3895,
+            "logLoss": 0.6431,
+            "positives": 118,
+            "precision": 0.2965,
+            "recall": 0.5678,
+            "rocAuc": 0.594,
+            "samples": 496,
+            "threshold": 0.5
+          },
+          "sampleSize": 496,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-14T17:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.6547,
+            "baseRate": 0.2638,
+            "brier": 0.2088,
+            "f1": 0.2838,
+            "logLoss": 0.6047,
+            "positives": 81,
+            "precision": 0.3134,
+            "recall": 0.2593,
+            "rocAuc": 0.5997,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-02T05:00:00+00:00",
+          "windowStart": "2026-08-28T21:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.6156,
+            "baseRate": 0.1987,
+            "brier": 0.2083,
+            "f1": 0.3295,
+            "logLoss": 0.6015,
+            "positives": 61,
+            "precision": 0.2522,
+            "recall": 0.4754,
+            "rocAuc": 0.6024,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-12T01:00:00+00:00",
+          "windowStart": "2026-10-02T05:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.6221,
+            "baseRate": 0.1857,
+            "brier": 0.201,
+            "f1": 0.275,
+            "logLoss": 0.5855,
+            "positives": 57,
+            "precision": 0.2136,
+            "recall": 0.386,
+            "rocAuc": 0.6316,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-19T09:00:00+00:00",
+          "windowStart": "2026-10-12T01:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.5928,
+            "baseRate": 0.2378,
+            "brier": 0.223,
+            "f1": 0.3243,
+            "logLoss": 0.6351,
+            "positives": 73,
+            "precision": 0.2679,
+            "recall": 0.411,
+            "rocAuc": 0.5276,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-27T09:00:00+00:00",
+          "windowStart": "2026-10-19T09:00:00+00:00"
+        }
+      ],
+      "featureSchemaVersion": "features-v1",
+      "metrics": {
+        "accuracy": 0.748,
+        "baseRate": 0.2379,
+        "baselineAuc": 0.594,
+        "brier": 0.1856,
+        "calibrationMethod": "isotonic",
+        "expectedCalibrationError": 0.0885,
+        "f1": 0.031,
+        "horizonBars": 12,
+        "logLoss": 0.7149,
+        "positives": 118,
+        "precision": 0.1818,
+        "rawRocAuc": 0.5715,
+        "recall": 0.0169,
+        "rocAuc": 0.6052,
+        "samples": 496,
+        "selectedAlgorithm": "random_forest",
+        "testSamples": 496,
+        "threshold": 0.5,
+        "trainSamples": 1566,
+        "validationSamples": 309,
+        "walkForwardAuc": 0.5903
+      },
+      "promotionGates": {
+        "all": true,
+        "auc": true,
+        "beatsActive": true,
+        "beatsBaseline": true,
+        "brier": true,
+        "calibration": true,
+        "enoughSamples": true,
+        "walkForward": true
+      },
+      "sampleCount": 2460,
+      "timeframes": [
+        "1d",
+        "1h",
+        "4h"
+      ],
+      "trainedAt": "2026-10-29T14:31:00.765817+00:00",
+      "trainingWindowEnd": "2026-10-14T05:00:00+00:00",
+      "trainingWindowStart": "2024-12-13T00:00:00+00:00",
+      "version": "model-20261029143100"
+    },
+    {
+      "algorithm": "random_forest",
+      "artifactPath": "models/model-20261029143337.joblib",
+      "datasetChecksum": "5151a605c617590265e38f9ef2bd3ea2b44abe3f7b4087c51a9ab650ece4895d",
+      "datasetVersion": "ds-20261029142736",
+      "evaluations": [
+        {
+          "kind": "OUT_OF_SAMPLE",
+          "metrics": {
+            "accuracy": 0.748,
+            "baseRate": 0.2379,
+            "brier": 0.1856,
+            "f1": 0.031,
+            "logLoss": 0.7149,
+            "positives": 118,
+            "precision": 0.1818,
+            "recall": 0.0169,
+            "rocAuc": 0.6052,
+            "samples": 496,
+            "threshold": 0.5
+          },
+          "sampleSize": 496,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-14T17:00:00+00:00"
+        },
+        {
+          "kind": "BASELINE",
+          "metrics": {
+            "accuracy": 0.5766,
+            "baseRate": 0.2379,
+            "brier": 0.23,
+            "f1": 0.3895,
+            "logLoss": 0.6431,
+            "positives": 118,
+            "precision": 0.2965,
+            "recall": 0.5678,
+            "rocAuc": 0.594,
+            "samples": 496,
+            "threshold": 0.5
+          },
+          "sampleSize": 496,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-14T17:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.6547,
+            "baseRate": 0.2638,
+            "brier": 0.2088,
+            "f1": 0.2838,
+            "logLoss": 0.6047,
+            "positives": 81,
+            "precision": 0.3134,
+            "recall": 0.2593,
+            "rocAuc": 0.5997,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-02T05:00:00+00:00",
+          "windowStart": "2026-08-28T21:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.6156,
+            "baseRate": 0.1987,
+            "brier": 0.2083,
+            "f1": 0.3295,
+            "logLoss": 0.6015,
+            "positives": 61,
+            "precision": 0.2522,
+            "recall": 0.4754,
+            "rocAuc": 0.6024,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-12T01:00:00+00:00",
+          "windowStart": "2026-10-02T05:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.6221,
+            "baseRate": 0.1857,
+            "brier": 0.201,
+            "f1": 0.275,
+            "logLoss": 0.5855,
+            "positives": 57,
+            "precision": 0.2136,
+            "recall": 0.386,
+            "rocAuc": 0.6316,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-19T09:00:00+00:00",
+          "windowStart": "2026-10-12T01:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.5928,
+            "baseRate": 0.2378,
+            "brier": 0.223,
+            "f1": 0.3243,
+            "logLoss": 0.6351,
+            "positives": 73,
+            "precision": 0.2679,
+            "recall": 0.411,
+            "rocAuc": 0.5276,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-27T09:00:00+00:00",
+          "windowStart": "2026-10-19T09:00:00+00:00"
+        },
+        {
+          "kind": "OUT_OF_SAMPLE",
+          "metrics": {
+            "accuracy": 0.748,
+            "baseRate": 0.2379,
+            "brier": 0.1856,
+            "f1": 0.031,
+            "logLoss": 0.7149,
+            "positives": 118,
+            "precision": 0.1818,
+            "recall": 0.0169,
+            "rocAuc": 0.6052,
+            "samples": 496,
+            "threshold": 0.5
+          },
+          "sampleSize": 496,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-14T17:00:00+00:00"
+        }
+      ],
+      "featureSchemaVersion": "features-v1",
+      "metrics": {
+        "accuracy": 0.748,
+        "baseRate": 0.2379,
+        "baselineAuc": 0.594,
+        "brier": 0.1856,
+        "calibrationMethod": "isotonic",
+        "expectedCalibrationError": 0.0885,
+        "f1": 0.031,
+        "horizonBars": 12,
+        "logLoss": 0.7149,
+        "noSkillBrier": 0.1813,
+        "positives": 118,
+        "precision": 0.1818,
+        "rawRocAuc": 0.5715,
+        "recall": 0.0169,
+        "rocAuc": 0.6052,
+        "samples": 496,
+        "selectedAlgorithm": "random_forest",
+        "testSamples": 496,
+        "threshold": 0.5,
+        "trainSamples": 1566,
+        "validationSamples": 309,
+        "walkForwardAuc": 0.5903
+      },
+      "promotionGates": {
+        "all": true,
+        "auc": true,
+        "beatsActive": true,
+        "beatsBaseline": true,
+        "brier": true,
+        "calibration": true,
+        "enoughSamples": true,
+        "walkForward": true
+      },
+      "sampleCount": 2460,
+      "timeframes": [
+        "1d",
+        "1h",
+        "4h"
+      ],
+      "trainedAt": "2026-10-29T14:33:38.524544+00:00",
+      "trainingWindowEnd": "2026-10-14T05:00:00+00:00",
+      "trainingWindowStart": "2024-12-13T00:00:00+00:00",
+      "version": "model-20261029143337"
+    },
+    {
+      "algorithm": "gradient_boosting",
+      "artifactPath": "models/model-20261029143423.joblib",
+      "datasetVersion": "ds-20261029142736",
+      "evaluations": [
+        {
+          "kind": "OUT_OF_SAMPLE",
+          "metrics": {
+            "accuracy": 0.7621,
+            "baseRate": 0.2379,
+            "brier": 0.1818,
+            "f1": 0.0,
+            "logLoss": 0.6773,
+            "positives": 118,
+            "precision": 0.0,
+            "recall": 0.0,
+            "rocAuc": 0.5991,
+            "samples": 496,
+            "threshold": 0.5
+          },
+          "sampleSize": 496,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-14T17:00:00+00:00"
+        },
+        {
+          "kind": "BASELINE",
+          "metrics": {
+            "accuracy": 0.5766,
+            "baseRate": 0.2379,
+            "brier": 0.23,
+            "f1": 0.3895,
+            "logLoss": 0.6431,
+            "positives": 118,
+            "precision": 0.2965,
+            "recall": 0.5678,
+            "rocAuc": 0.594,
+            "samples": 496,
+            "threshold": 0.5
+          },
+          "sampleSize": 496,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-14T17:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.7296,
+            "baseRate": 0.2638,
+            "brier": 0.2103,
+            "f1": 0.2523,
+            "logLoss": 0.6385,
+            "positives": 81,
+            "precision": 0.4667,
+            "recall": 0.1728,
+            "rocAuc": 0.5514,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-02T05:00:00+00:00",
+          "windowStart": "2026-08-28T21:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.7394,
+            "baseRate": 0.1987,
+            "brier": 0.1718,
+            "f1": 0.1667,
+            "logLoss": 0.5146,
+            "positives": 61,
+            "precision": 0.2286,
+            "recall": 0.1311,
+            "rocAuc": 0.6294,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-12T01:00:00+00:00",
+          "windowStart": "2026-10-02T05:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.8241,
+            "baseRate": 0.1857,
+            "brier": 0.1465,
+            "f1": 0.2703,
+            "logLoss": 0.4537,
+            "positives": 57,
+            "precision": 0.5882,
+            "recall": 0.1754,
+            "rocAuc": 0.6905,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-19T09:00:00+00:00",
+          "windowStart": "2026-10-12T01:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.759,
+            "baseRate": 0.2378,
+            "brier": 0.184,
+            "f1": 0.1591,
+            "logLoss": 0.5578,
+            "positives": 73,
+            "precision": 0.4667,
+            "recall": 0.0959,
+            "rocAuc": 0.5935,
+            "samples": 307,
+            "threshold": 0.5
+          },
+          "sampleSize": 307,
+          "windowEnd": "2026-10-27T09:00:00+00:00",
+          "windowStart": "2026-10-19T09:00:00+00:00"
+        }
+      ],
+      "featureSchemaVersion": "features-v1",
+      "metrics": {
+        "accuracy": 0.7621,
+        "baseRate": 0.2379,
+        "baselineAuc": 0.594,
+        "brier": 0.1818,
+        "calibrationMethod": "isotonic",
+        "expectedCalibrationError": 0.0614,
+        "f1": 0.0,
+        "horizonBars": 12,
+        "logLoss": 0.6773,
+        "noSkillBrier": 0.1813,
+        "positives": 118,
+        "precision": 0.0,
+        "rawRocAuc": 0.6343,
+        "recall": 0.0,
+        "rocAuc": 0.5991,
+        "samples": 496,
+        "selectedAlgorithm": "gradient_boosting",
+        "testSamples": 496,
+        "threshold": 0.5,
+        "trainSamples": 1566,
+        "validationSamples": 309,
+        "walkForwardAuc": 0.6162
+      },
+      "promotionGates": {
+        "all": true,
+        "auc": true,
+        "beatsActive": true,
+        "beatsBaseline": true,
+        "brier": true,
+        "calibration": true,
+        "enoughSamples": true,
+        "walkForward": true
+      },
+      "sampleCount": 2460,
+      "timeframes": [
+        "1d",
+        "1h",
+        "4h"
+      ],
+      "trainedAt": "2026-10-29T14:34:23.778295+00:00",
+      "trainingWindowEnd": "2026-10-14T05:00:00+00:00",
+      "trainingWindowStart": "2024-12-13T00:00:00+00:00",
+      "version": "model-20261029143423"
+    },
+    {
+      "algorithm": "random_forest",
+      "artifactPath": "models/model-20261029143514.joblib",
+      "datasetVersion": "ds-20261029142736",
+      "evaluations": [
+        {
+          "kind": "OUT_OF_SAMPLE",
+          "metrics": {
+            "accuracy": 0.7292,
+            "baseRate": 0.2708,
+            "brier": 0.2208,
+            "f1": 0.0,
+            "logLoss": 0.67,
+            "positives": 39,
+            "precision": 0.0,
+            "recall": 0.0,
+            "rocAuc": 0.5626,
+            "samples": 144,
+            "threshold": 0.5
+          },
+          "sampleSize": 144,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-21T13:00:00+00:00"
+        },
+        {
+          "kind": "BASELINE",
+          "metrics": {
+            "accuracy": 0.5556,
+            "baseRate": 0.2708,
+            "brier": 0.2612,
+            "f1": 0.4576,
+            "logLoss": 0.7196,
+            "positives": 39,
+            "precision": 0.3418,
+            "recall": 0.6923,
+            "rocAuc": 0.6542,
+            "samples": 144,
+            "threshold": 0.5
+          },
+          "sampleSize": 144,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-21T13:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.7159,
+            "baseRate": 0.1591,
+            "brier": 0.1821,
+            "f1": 0.1935,
+            "logLoss": 0.5487,
+            "positives": 14,
+            "precision": 0.1765,
+            "recall": 0.2143,
+            "rocAuc": 0.7037,
+            "samples": 88,
+            "threshold": 0.5
+          },
+          "sampleSize": 88,
+          "windowEnd": "2026-10-18T17:00:00+00:00",
+          "windowStart": "2026-10-15T13:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.875,
+            "baseRate": 0.1023,
+            "brier": 0.1422,
+            "f1": 0.0,
+            "logLoss": 0.4593,
+            "positives": 9,
+            "precision": 0.0,
+            "recall": 0.0,
+            "rocAuc": 0.5809,
+            "samples": 88,
+            "threshold": 0.5
+          },
+          "sampleSize": 88,
+          "windowEnd": "2026-10-20T21:00:00+00:00",
+          "windowStart": "2026-10-18T17:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.7955,
+            "baseRate": 0.1818,
+            "brier": 0.1596,
+            "f1": 0.1,
+            "logLoss": 0.4947,
+            "positives": 16,
+            "precision": 0.25,
+            "recall": 0.0625,
+            "rocAuc": 0.6684,
+            "samples": 88,
+            "threshold": 0.5
+          },
+          "sampleSize": 88,
+          "windowEnd": "2026-10-23T01:00:00+00:00",
+          "windowStart": "2026-10-20T21:00:00+00:00"
+        },
+        {
+          "kind": "WALK_FORWARD",
+          "metrics": {
+            "accuracy": 0.6818,
+            "baseRate": 0.3295,
+            "brier": 0.2232,
+            "f1": 0.2632,
+            "logLoss": 0.6379,
+            "positives": 29,
+            "precision": 0.5556,
+            "recall": 0.1724,
+            "rocAuc": 0.5622,
+            "samples": 88,
+            "threshold": 0.5
+          },
+          "sampleSize": 88,
+          "windowEnd": "2026-10-27T13:00:00+00:00",
+          "windowStart": "2026-10-23T01:00:00+00:00"
+        }
+      ],
+      "featureSchemaVersion": "features-v1",
+      "metrics": {
+        "accuracy": 0.7292,
+        "baseRate": 0.2708,
+        "baselineAuc": 0.6542,
+        "brier": 0.2208,
+        "calibrationMethod": "sigmoid",
+        "expectedCalibrationError": 0.1543,
+        "f1": 0.0,
+        "horizonBars": 12,
+        "logLoss": 0.67,
+        "noSkillBrier": 0.1975,
+        "positives": 39,
+        "precision": 0.0,
+        "rawRocAuc": 0.5626,
+        "recall": 0.0,
+        "rocAuc": 0.5626,
+        "samples": 144,
+        "selectedAlgorithm": "random_forest",
+        "testSamples": 144,
+        "threshold": 0.5,
+        "trainSamples": 448,
+        "validationSamples": 88,
+        "walkForwardAuc": 0.6288
+      },
+      "promotionGates": {
+        "all": false,
+        "auc": true,
+        "beatsActive": true,
+        "beatsBaseline": false,
+        "brier": true,
+        "calibration": false,
+        "enoughSamples": true,
+        "walkForward": true
+      },
+      "sampleCount": 705,
+      "timeframes": [
+        "1h"
+      ],
+      "trainedAt": "2026-10-29T14:35:15.328104+00:00",
+      "trainingWindowEnd": "2026-10-21T01:00:00+00:00",
+      "trainingWindowStart": "2026-10-03T05:00:00+00:00",
+      "version": "model-20261029143514"
+    }
+  ]
+}

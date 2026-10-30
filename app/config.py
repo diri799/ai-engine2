@@ -1,0 +1,88 @@
+"""Runtime configuration for the AI engine.
+
+The service is intentionally configuration-light: it only needs a shared
+service token, artifact locations and a handful of inference guardrails.
+Secrets are read from the environment (or a local .env file that is never
+committed); nothing sensitive is ever returned over HTTP.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+
+ENGINE_VERSION = "0.1.0"
+STRATEGY_VERSION = "smc-hybrid-1.0.0"
+SCHEMA_VERSION = "1.0.0"
+FEATURE_SCHEMA_VERSION = "features-v1"
+
+#: Minimum number of completed candles required on the analysis timeframe.
+MIN_TARGET_CANDLES = 60
+#: Minimum number of completed candles required on a context timeframe.
+MIN_CONTEXT_CANDLES = 40
+#: How long a last candle may be "old" before data is considered stale.
+STALE_AFTER_MINUTES: dict[str, int] = {
+    "5m": 30,
+    "15m": 60,
+    "1h": 180,
+    "4h": 720,
+    "1d": 4320,
+}
+#: Maximum number of bars used by analysis, per timeframe.
+MAX_BARS = 1500
+
+
+def _load_dotenv(path: Path) -> None:
+    """Minimal .env loader (keeps the dependency footprint small)."""
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+@dataclass(frozen=True)
+class Settings:
+    env: str
+    host: str
+    port: int
+    log_level: str
+    artifact_dir: Path
+    service_token: str
+    max_candles_per_timeframe: int
+    max_request_bytes: int
+    data_stale_after_minutes: int
+    active_model_version: str | None
+    train_horizon_bars: int
+    train_min_samples: int
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    _load_dotenv(Path(__file__).resolve().parent.parent / ".env")
+    artifact_dir = Path(os.getenv("ARTIFACT_DIR", "artifacts"))
+    if not artifact_dir.is_absolute():
+        artifact_dir = (Path(__file__).resolve().parent.parent / artifact_dir).resolve()
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    return Settings(
+        env=os.getenv("ENV", "development"),
+        host=os.getenv("AI_ENGINE_HOST", "127.0.0.1"),
+        port=int(os.getenv("AI_ENGINE_PORT", "8000")),
+        log_level=os.getenv("LOG_LEVEL", "info"),
+        artifact_dir=artifact_dir,
+        service_token=os.getenv("SERVICE_TOKEN", ""),
+        max_candles_per_timeframe=int(os.getenv("MAX_CANDLES_PER_TIMEFRAME", "5000")),
+        max_request_bytes=int(os.getenv("MAX_REQUEST_BYTES", "4000000")),
+        data_stale_after_minutes=int(os.getenv("DATA_STALE_AFTER_MINUTES", "90")),
+        active_model_version=os.getenv("ACTIVE_MODEL_VERSION") or None,
+        train_horizon_bars=int(os.getenv("TRAIN_HORIZON_BARS", "12")),
+        train_min_samples=int(os.getenv("TRAIN_MIN_SAMPLES", "60")),
+    )

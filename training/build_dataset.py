@@ -1,0 +1,302 @@
+"""Build a versioned supervised dataset from exported candles.
+
+Usage:
+    ./.venv/bin/python -m training.build_dataset \
+        --exports artifacts/exports --timeframes 1h 4h --horizon 12
+
+Every sample is generated **as of bar t**, using only candles up to and
+including t (plus higher-timeframe candles that closed by that time). The
+label then looks forward using ``app.evaluation.labels``. Signals and labels
+are stored together so the exact assumptions are auditable.
+
+Outputs:
+    artifacts/datasets/ds-<timestamp>.csv.gz
+    artifacts/datasets/ds-<timestamp>.meta.json
+and registers the dataset in artifacts/registry.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from app.config import FEATURE_SCHEMA_VERSION, STRATEGY_VERSION, get_settings
+from app.data.schemas import StrategyConfig, Timeframe
+from app.evaluation.labels import label_candidate
+from app.features.feature_builder import FEATURE_NAMES, build_features
+from app.features.indicators import add_indicators, session_for
+from app.features.market_structure import analyse
+from app.models import registry
+from app.strategies.candidates import generate
+from app.strategies.regime import classify
+from app.strategies.scoring import score_candidate
+from training.common import dataset_checksum, htf_window, load_exports, timeframe_minutes
+
+DEFAULT_STRATEGY = StrategyConfig(
+    version=STRATEGY_VERSION,
+    minRewardRisk=1.0,
+    minSetupScore=0.0,
+    expiryMinutes=1440,
+    maxSpreadPips=5.0,
+    setupTypes=[
+        "bos_continuation",
+        "choch_reversal",
+        "liquidity_sweep_reversal",
+        "order_block_reaction",
+        "fvg_retracement",
+    ],
+    minProbability=None,
+)
+
+LABEL_DEFINITION = (
+    "1 = first target reached before stop within horizon bars after entry; "
+    "0 = stop first, or neither barrier within the horizon; ambiguous same-bar "
+    "barrier touches are excluded. Limit entries fill at the near zone edge; "
+    "market entries at the signal close. No costs modelled."
+)
+
+
+def build(
+    exports_dir: Path,
+    output_dir: Path,
+    timeframes: list[str],
+    pairs: list[str] | None,
+    horizon: int,
+    stride: int,
+    max_bars: int,
+    warmup: int,
+) -> Path:
+    exports = load_exports(exports_dir)
+    if not exports:
+        raise SystemExit(f"No candle exports found in {exports_dir}. Run `npm run export:candles -w backend` first.")
+
+    rows: list[dict[str, object]] = []
+    source_series: list[dict[str, object]] = []
+    skipped_frames: list[dict[str, str]] = []
+    scored = 0
+    below_min_score = 0
+    unresolved = 0
+    for (pair, timeframe), export in sorted(exports.items()):
+        if timeframes and timeframe not in timeframes:
+            continue
+        if pairs and pair not in pairs:
+            continue
+        frame = export.candles
+        if len(frame) < warmup + horizon + 10:
+            skipped_frames.append(
+                {
+                    "pair": pair,
+                    "timeframe": timeframe,
+                    "reason": f"only {len(frame)} candles (needs {warmup + horizon + 10})",
+                }
+            )
+            continue
+        source_series.append(
+            {
+                "pair": pair,
+                "timeframe": timeframe,
+                "candles": int(len(frame)),
+                "windowStart": pd.Timestamp(frame["time"].iloc[0]).isoformat(),
+                "windowEnd": pd.Timestamp(frame["time"].iloc[-1]).isoformat(),
+                "provider": export.provider,
+                "providerMode": export.provider_mode,
+                "exportedAt": export.exported_at,
+                "completeness": export.completeness,
+                "targetBars": export.target_bars,
+                "warnings": export.warnings or [],
+            }
+        )
+        horizon_minutes = horizon * timeframe_minutes(timeframe)
+        start = max(warmup, len(frame) - max_bars)
+        for signal_index in range(start, len(frame) - horizon - 1, max(stride, 1)):
+            window = frame.iloc[: signal_index + 1].copy()
+            as_of = window["time"].iloc[-1].to_pydatetime()
+            enriched = window.copy()
+            enriched["session"] = [session_for(ts.to_pydatetime()) for ts in enriched["time"]]
+            enriched = add_indicators(enriched)
+            context = htf_window(exports, pair, timeframe, pd.Timestamp(as_of))
+            context_enriched = None
+            if context is not None and len(context) >= 30:
+                context_enriched = add_indicators(context.copy())
+            structure = analyse(enriched, context_enriched, pair, Timeframe(timeframe))
+            regime = classify(enriched)
+            candidates = generate(enriched, structure, DEFAULT_STRATEGY, pair, Timeframe(timeframe))
+            for candidate in candidates:
+                score, _ = score_candidate(candidate, structure, regime.label, enriched)
+                candidate.score = score
+                scored += 1
+                if score < 40:
+                    below_min_score += 1
+                    continue
+                label = label_candidate(frame, signal_index, candidate, horizon)
+                if label.label is None:
+                    unresolved += 1
+                    continue
+                features = build_features(enriched, structure, regime.label, candidate, as_of)
+                row: dict[str, object] = {
+                    "pair": pair,
+                    "timeframe": timeframe,
+                    "signalTime": as_of.isoformat(),
+                    "horizonMinutes": horizon_minutes,
+                    "setupType": candidate.setup_type.value,
+                    "direction": candidate.direction.value,
+                    "entryType": candidate.entry_type,
+                    "score": score,
+                    "rewardRisk": candidate.reward_risk,
+                    "label": label.label,
+                    "outcome": label.outcome,
+                    "barsToResolve": label.bars_to_resolve,
+                    "mfeR": label.mfe_r,
+                    "maeR": label.mae_r,
+                }
+                row.update(features)
+                rows.append(row)
+
+    if not rows:
+        raise SystemExit("No labelled samples were produced; check the export size and warmup settings.")
+
+    dataset = pd.DataFrame(rows)
+    dataset = dataset.sort_values("signalTime").reset_index(drop=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    version = f"ds-{stamp}"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    path = output_dir / f"{version}.csv.gz"
+    with gzip.open(path, "wt", encoding="utf-8", newline="") as handle:
+        dataset.to_csv(handle, index=False)
+
+    meta = {
+        "version": version,
+        "path": str(path.relative_to(get_settings().artifact_dir))
+        if path.is_relative_to(get_settings().artifact_dir)
+        else str(path),
+        "sampleCount": int(len(dataset)),
+        "labelCounts": {str(key): int(value) for key, value in dataset["label"].value_counts().items()},
+        "pairCount": int(dataset["pair"].nunique()),
+        "pairs": sorted(dataset["pair"].unique().tolist()),
+        "timeframes": sorted(dataset["timeframe"].unique().tolist()),
+        "windowStart": str(dataset["signalTime"].iloc[0]),
+        "windowEnd": str(dataset["signalTime"].iloc[-1]),
+        "featureSchemaVersion": FEATURE_SCHEMA_VERSION,
+        "featureNames": FEATURE_NAMES,
+        "labelDefinition": LABEL_DEFINITION,
+        "horizonBars": horizon,
+        "horizonMinutes": sorted(dataset["horizonMinutes"].unique().tolist()),
+        "strategyVersion": STRATEGY_VERSION,
+        "checksum": dataset_checksum(path),
+        "createdAt": datetime.now(timezone.utc).isoformat(),
+        "sampling": {
+            "strideBars": stride,
+            "maxBarsPerSeries": max_bars,
+            "warmupBars": warmup,
+            "horizonBars": horizon,
+            "labelOverlapBars": max(0, horizon - max(stride, 1)),
+            "minSetupScore": 40,
+            "candidatesScored": scored,
+            "candidatesBelowMinScore": below_min_score,
+            "candidatesUnresolved": unresolved,
+            "skippedFrames": skipped_frames,
+        },
+        "composition": _composition(dataset),
+        "sourceSeries": source_series,
+        "featureAudit": _feature_audit(dataset),
+    }
+    meta_path = output_dir / f"{version}.meta.json"
+    meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    registry.upsert_dataset(
+        {
+            "version": version,
+            "path": meta["path"],
+            "sampleCount": meta["sampleCount"],
+            "pairCount": meta["pairCount"],
+            "windowStart": meta["windowStart"],
+            "windowEnd": meta["windowEnd"],
+            "featureSchemaVersion": FEATURE_SCHEMA_VERSION,
+            "labelDefinition": LABEL_DEFINITION,
+            "checksum": meta["checksum"],
+            "createdAt": meta["createdAt"],
+        }
+    )
+    print(f"dataset {version}: {len(dataset)} samples, label counts {meta['labelCounts']}")
+    print(f"composition by timeframe: { {tf: entry['samples'] for tf, entry in meta['composition']['byTimeframe'].items()} }")
+    print(f"composition by pair: { {pair: entry['samples'] for pair, entry in meta['composition']['byPair'].items()} }")
+    audit = meta["featureAudit"]
+    if audit["nanCounts"] or audit["infiniteCounts"] or audit["constantFeatures"]:
+        print(f"feature audit: nan={audit['nanCounts']} inf={audit['infiniteCounts']} constant={audit['constantFeatures']}")
+    print(f"written to {path}")
+    return path
+
+
+def _composition(dataset: pd.DataFrame) -> dict[str, object]:
+    def summary(group: pd.DataFrame) -> dict[str, object]:
+        return {
+            "samples": int(len(group)),
+            "labelCounts": {str(key): int(value) for key, value in group["label"].value_counts().items()},
+            "windowStart": str(group["signalTime"].iloc[0]),
+            "windowEnd": str(group["signalTime"].iloc[-1]),
+        }
+
+    by_timeframe = {str(tf): summary(group) for tf, group in dataset.groupby("timeframe")}
+    by_pair = {str(pair): summary(group) for pair, group in dataset.groupby("pair")}
+    by_pair_timeframe = {
+        f"{pair}|{timeframe}": summary(group)
+        for (pair, timeframe), group in dataset.groupby(["pair", "timeframe"])
+    }
+    return {
+        "byTimeframe": by_timeframe,
+        "byPair": by_pair,
+        "byPairTimeframe": by_pair_timeframe,
+    }
+
+
+def _feature_audit(dataset: pd.DataFrame) -> dict[str, object]:
+    nan_counts = {
+        name: int(dataset[name].isna().sum())
+        for name in FEATURE_NAMES
+        if bool(dataset[name].isna().any())
+    }
+    inf_counts = {
+        name: int(np.isinf(dataset[name].to_numpy(dtype=float)).sum())
+        for name in FEATURE_NAMES
+        if bool(np.isinf(dataset[name].to_numpy(dtype=float)).any())
+    }
+    constant = [name for name in FEATURE_NAMES if dataset[name].nunique(dropna=False) <= 1]
+    return {
+        "nanCounts": nan_counts,
+        "infiniteCounts": inf_counts,
+        "constantFeatures": constant,
+        "allFinite": not inf_counts,
+    }
+
+
+def main() -> None:
+    settings = get_settings()
+    parser = argparse.ArgumentParser(description="Build a labelled dataset from exported candles")
+    parser.add_argument("--exports", type=Path, default=settings.artifact_dir / "exports")
+    parser.add_argument("--output", type=Path, default=settings.artifact_dir / "datasets")
+    parser.add_argument("--timeframes", nargs="*", default=["1h", "4h"], choices=["5m", "15m", "1h", "4h", "1d"])
+    parser.add_argument("--pairs", nargs="*", default=None)
+    parser.add_argument("--horizon", type=int, default=settings.train_horizon_bars)
+    parser.add_argument("--stride", type=int, default=4)
+    parser.add_argument("--max-bars", type=int, default=600)
+    parser.add_argument("--warmup", type=int, default=220)
+    args = parser.parse_args()
+    build(
+        exports_dir=args.exports,
+        output_dir=args.output,
+        timeframes=args.timeframes,
+        pairs=args.pairs,
+        horizon=args.horizon,
+        stride=args.stride,
+        max_bars=args.max_bars,
+        warmup=args.warmup,
+    )
+
+
+if __name__ == "__main__":
+    main()
