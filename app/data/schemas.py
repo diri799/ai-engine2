@@ -195,6 +195,15 @@ class SignalPayload(BaseModel):
     warnings: list[str]
     strategyVersion: str
     modelVersion: str | None = None
+    # Additive decision-layer attribution. These are optional so a signal
+    # produced without the engine layer still satisfies the contract.
+    engines: list[str] = Field(default_factory=list)
+    engineWeights: dict[str, float] = Field(default_factory=dict)
+    decisionConfidence: float | None = None
+    holdingHorizonBars: int | None = None
+    limitations: list[str] = Field(default_factory=list)
+    supportingEvidence: list[str] = Field(default_factory=list)
+    contradictingEvidence: list[str] = Field(default_factory=list)
 
 
 class DataGap(BaseModel):
@@ -236,6 +245,74 @@ class CandidateOut(BaseModel):
     rejections: list[str]
 
 
+class EngineObservationOut(BaseModel):
+    key: str
+    label: str
+    family: str = ""
+    direction: int
+    weight: float
+    value: float | None = None
+    description: str
+
+
+class EngineAssessmentOut(BaseModel):
+    engine: str
+    version: str
+    status: Literal["ok", "insufficient_data", "unavailable"]
+    direction: Literal["BUY", "SELL", "NONE"]
+    bias: float
+    confidence: float
+    supporting: list[str]
+    contradicting: list[str]
+    observations: list[EngineObservationOut]
+    notes: list[str]
+    features: dict[str, float]
+    dataPoints: int
+
+
+class RegimeEvidenceOut(BaseModel):
+    key: str
+    label: str
+    value: float | None = None
+    description: str
+
+
+class RegimeIntelligenceOut(BaseModel):
+    label: str
+    trendDirection: int
+    volatilityRegime: str
+    confidence: float
+    uncertainty: float
+    trendStrength: float
+    reversalRisk: float
+    evidence: list[RegimeEvidenceOut]
+    supporting: list[str]
+    contradicting: list[str]
+    suitability: dict[str, float]
+    suitabilityBasis: str
+    alternatives: list[dict[str, object]]
+    notes: list[str]
+    dataPoints: int
+
+
+class DecisionOut(BaseModel):
+    action: Literal["BUY", "SELL", "NO_TRADE"]
+    direction: Literal["BUY", "SELL", "NONE"]
+    confidence: float
+    agreement: float
+    bias: float
+    weights: dict[str, float]
+    engines: list[str]
+    reasons: list[str]
+    contradictions: list[str]
+    vetoes: list[str]
+    limitations: list[str]
+    candidateId: str | None
+    expectedMove: float | None
+    riskDistance: float | None
+    holdingHorizonBars: int | None
+
+
 class Timings(BaseModel):
     total: float
     features: float
@@ -259,6 +336,9 @@ class AnalysisResponse(BaseModel):
     signal: SignalPayload | None
     noSetupReason: str | None
     timingsMs: Timings
+    engines: list[EngineAssessmentOut] = Field(default_factory=list)
+    regimeIntelligence: RegimeIntelligenceOut | None = None
+    decision: DecisionOut | None = None
 
 
 class ModelEvaluation(BaseModel):

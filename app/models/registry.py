@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,7 @@ def datasets_dir() -> Path:
 
 
 def _empty() -> dict[str, Any]:
-    return {"activeVersion": None, "models": [], "datasets": []}
+    return {"activeVersion": None, "models": [], "datasets": [], "history": []}
 
 
 def load() -> dict[str, Any]:
@@ -58,10 +59,13 @@ def load() -> dict[str, Any]:
     data.setdefault("activeVersion", None)
     data.setdefault("models", [])
     data.setdefault("datasets", [])
+    data.setdefault("history", [])
     if not isinstance(data["models"], list):
         data["models"] = []
     if not isinstance(data["datasets"], list):
         data["datasets"] = []
+    if not isinstance(data["history"], list):
+        data["history"] = []
     return data
 
 
@@ -130,9 +134,15 @@ def active_version() -> str | None:
     return version
 
 
-def set_active(version: str | None) -> None:
+def set_active(version: str | None, *, reason: str | None = None) -> dict[str, Any]:
+    """Activate a version that passed every gate and append an audit event.
+
+    Returns the history event so callers can persist the exact same identifier
+    instead of guessing whether a promotion has already been recorded.
+    """
     with _LOCK:
         registry = load()
+        previous = registry.get("activeVersion")
         if version is not None:
             entry = next(
                 (model for model in registry["models"] if model.get("version") == version),
@@ -145,8 +155,23 @@ def set_active(version: str | None) -> None:
                 raise ValueError(
                     f"Model {version} did not pass promotion gates: {', '.join(blockers)}"
                 )
+        event = {
+            "id": uuid.uuid4().hex,
+            "action": "PROMOTE" if version is not None else "DEACTIVATE",
+            "fromVersion": previous,
+            "toVersion": version,
+            "reason": reason,
+            "occurredAt": utc_now(),
+        }
         registry["activeVersion"] = version
+        registry["history"].append(event)
         save(registry)
+        return event
+
+
+def latest_history(limit: int = 50) -> list[dict[str, Any]]:
+    history = load()["history"]
+    return list(reversed(history))[: max(0, limit)]
 
 
 def snapshot() -> dict[str, Any]:

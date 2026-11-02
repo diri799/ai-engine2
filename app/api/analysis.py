@@ -64,7 +64,7 @@ def list_models() -> ModelRegistryResponse:
     dependencies=[Depends(require_service_token)],
     tags=["models"],
 )
-def activate_model(version: str) -> dict[str, str | None]:
+def activate_model(version: str) -> dict[str, object]:
     if registry.find_model(version) is None:
         raise HTTPException(status_code=404, detail=f"Unknown model version {version}")
     try:
@@ -76,4 +76,12 @@ def activate_model(version: str) -> dict[str, str | None]:
             status_code=409,
             detail=f"Model {version} could not be activated: {model_service.error}",
         )
-    return {"activeVersion": active}
+    event = next(
+        (
+            item
+            for item in registry.latest_history(10)
+            if item.get("toVersion") == active
+        ),
+        None,
+    )
+    return {"activeVersion": active, "event": event}

@@ -36,6 +36,12 @@ from app.data.schemas import (
     Timings,
 )
 from app.data.validation import HTF_CONTEXT, TIMEFRAME_MINUTES, PreparedData, prepare
+from app.engines.base import EngineAssessment
+from app.engines.decision import decide
+from app.engines.market_structure_engine import analyse_market_structure
+from app.engines.regime_engine import analyse_regime
+from app.engines.statistical_engine import analyse_statistical
+from app.engines.technique_engine import analyse_techniques
 from app.features.feature_builder import build_features
 from app.features.indicators import add_indicators, format_price, session_for, snapshot
 from app.features.market_structure import MarketStructure, analyse
@@ -115,6 +121,41 @@ def _indicator_evidence(pair: str, indicators: IndicatorSnapshot, session: str |
     return evidence
 
 
+def _run_engines(
+    target: pd.DataFrame,
+    enriched: dict[Timeframe, pd.DataFrame],
+    structure: MarketStructure,
+    *,
+    pair: str,
+    timeframe: Timeframe,
+) -> list[EngineAssessment]:
+    higher = {
+        htf.value: enriched[htf]
+        for htf in HTF_CONTEXT[timeframe]
+        if htf in enriched
+    }
+    return [
+        analyse_market_structure(
+            target,
+            pair=pair,
+            timeframe=timeframe.value,
+            higher_frames=higher or None,
+        ),
+        analyse_techniques(target, structure, pair=pair, timeframe=timeframe.value),
+        analyse_statistical(target, pair=pair, timeframe=timeframe.value),
+    ]
+
+
+def _unique(items) -> list[str]:  # type: ignore[no-untyped-def]
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in items:
+        if item not in seen:
+            seen.add(item)
+            ordered.append(item)
+    return ordered
+
+
 def _no_setup_reason(
     quality: DataQuality,
     candidates: list[Candidate],
@@ -146,8 +187,16 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResponse:
     htf_frame = enriched[htf_timeframes[0]] if htf_timeframes else None
     structure = analyse(target, htf_frame, request.pair, request.timeframe)
     regime = classify(target)
+    regime_intelligence = analyse_regime(target)
     indicators = snapshot(target, request.pair, structure.session)
     candidates = generate(target, structure, request.strategy, request.pair, request.timeframe)
+    engines = _run_engines(
+        target,
+        enriched,
+        structure,
+        pair=request.pair,
+        timeframe=request.timeframe,
+    )
     smc_ms = (time.perf_counter() - smc_start) * 1000
 
     model_start = time.perf_counter()
@@ -182,12 +231,14 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResponse:
         candidate.eligible = not candidate.rejections
     model_ms = (time.perf_counter() - model_start) * 1000
 
-    eligible = [candidate for candidate in candidates if candidate.eligible]
-    eligible.sort(
-        key=lambda candidate: (candidate.probability or 0.0, candidate.score),
-        reverse=True,
+    decision = decide(
+        assessments=engines,
+        regime=regime_intelligence,
+        candidates=candidates,
+        quality=prepared.quality,
+        atr=structure.atr_last,
     )
-    chosen = eligible[0] if eligible else None
+    chosen = decision.candidate if decision.traded else None
 
     signal: SignalPayload | None = None
     if chosen is not None:
@@ -254,11 +305,33 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResponse:
             indicators=indicators,
             regime=regime.label,
             probability=probability,
-            reasons=chosen.reasons[:20],
+            reasons=[*decision.reasons, *chosen.reasons][:20],
             warnings=warnings,
             strategyVersion=request.strategy.version or STRATEGY_VERSION,
             modelVersion=chosen.model_version,
+            engines=decision.engines,
+            engineWeights={
+                name: round(value, 4) for name, value in decision.weights.items()
+            },
+            decisionConfidence=round(decision.confidence, 4),
+            holdingHorizonBars=decision.holding_horizon_bars,
+            limitations=decision.limitations,
+            supportingEvidence=_unique(
+                item for engine in engines for item in engine.supporting
+            )[:8],
+            contradictingEvidence=_unique(
+                item for engine in engines for item in engine.contradicting
+            )[:8],
         )
+
+    if signal is not None:
+        no_setup_reason: str | None = None
+    elif decision.vetoes:
+        no_setup_reason = (
+            "Decision layer withheld a signal: " + " ".join(decision.vetoes)
+        )
+    else:
+        no_setup_reason = _no_setup_reason(prepared.quality, candidates)
 
     candidates_out = [
         CandidateOut(
@@ -292,11 +365,14 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResponse:
         indicators=indicators,
         candidates=candidates_out,
         signal=signal,
-        noSetupReason=None if signal is not None else _no_setup_reason(prepared.quality, candidates),
+        noSetupReason=no_setup_reason,
         timingsMs=Timings(
             total=round(total_ms, 2),
             features=round(features_ms, 2),
             smc=round(smc_ms, 2),
             model=round(model_ms, 2),
         ),
+        engines=[engine.as_dict() for engine in engines],
+        regimeIntelligence=regime_intelligence.as_dict(),
+        decision=decision.as_dict(),
     )

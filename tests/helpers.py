@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime, timedelta, timezone
 
 import pandas as pd
@@ -8,6 +9,48 @@ from app.data.schemas import Direction, Evidence, EvidenceKind, SetupType
 from app.strategies.candidates import Candidate
 
 BASE = datetime(2026, 1, 5, 0, 0, tzinfo=timezone.utc)
+
+
+def price_frame(closes: list[float], wick: float = 0.0001) -> pd.DataFrame:
+    """Build causal OHLC candles from a deterministic close series.
+
+    Strict fractal swings need unique highs and lows. Deriving the wick from
+    the bar's own body keeps the peak bar strictly above its neighbour, so
+    swing detection has something real to find instead of ties.
+    """
+    rows = []
+    for index, close in enumerate(closes):
+        previous = closes[index - 1] if index else close
+        # A deterministic asymmetric wick avoids the tied highs/lows a purely
+        # symmetric synthetic series produces, which no fractal detector can
+        # resolve.
+        noise = ((index * 2654435761) % 1000) / 1000.0
+        reach = abs(close - previous) * 0.5 + wick
+        high = max(previous, close) + reach * (1.0 + 0.6 * noise)
+        low = min(previous, close) - reach * (1.6 - 0.6 * noise)
+        rows.append(
+            {
+                "time": BASE + timedelta(hours=index),
+                "open": previous,
+                "high": high,
+                "low": low,
+                "close": close,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def drifting_closes(
+    drift: float,
+    amplitude: float = 0.0009,
+    period: float = 12.0,
+    count: int = 220,
+    start: float = 1.10,
+) -> list[float]:
+    return [
+        start + drift * index + amplitude * math.sin(2.0 * math.pi * index / period)
+        for index in range(count)
+    ]
 
 
 def make_frame(rows: list[tuple[float, float, float, float]]) -> pd.DataFrame:

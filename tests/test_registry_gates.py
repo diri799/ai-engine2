@@ -70,3 +70,40 @@ def test_blockers_lists_only_failed_gates(artifact_dir: Path) -> None:
         _entry("mixed", {"all": False, "auc": False, "brier": True, "beatsBaseline": False})
     )
     assert blockers == ["auc", "beatsBaseline"]
+
+
+def test_promotion_appends_an_audit_event(artifact_dir: Path) -> None:
+    _write(artifact_dir, [_entry("passed", {"all": True, "auc": True, "brier": True})])
+    event = registry.set_active("passed", reason="reviewed")
+    assert event["action"] == "PROMOTE"
+    assert event["fromVersion"] is None
+    assert event["toVersion"] == "passed"
+    history = registry.latest_history()
+    assert len(history) == 1
+    assert history[0]["id"] == event["id"]
+    assert registry.active_version() == "passed"
+
+
+def test_a_refused_promotion_does_not_append_history(artifact_dir: Path) -> None:
+    _write(
+        artifact_dir,
+        [_entry("failed", {"all": False, "auc": False, "brier": True})],
+    )
+    with pytest.raises(ValueError):
+        registry.set_active("failed")
+    assert registry.latest_history() == []
+
+
+def test_rollback_records_the_previous_version(artifact_dir: Path) -> None:
+    _write(
+        artifact_dir,
+        [
+            _entry("first", {"all": True, "auc": True}),
+            _entry("second", {"all": True, "auc": True}),
+        ],
+    )
+    registry.set_active("first")
+    event = registry.set_active("second", reason="rollback")
+    assert event["fromVersion"] == "first"
+    assert event["toVersion"] == "second"
+    assert [item["toVersion"] for item in registry.latest_history()] == ["second", "first"]
