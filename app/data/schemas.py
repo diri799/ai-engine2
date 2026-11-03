@@ -313,6 +313,67 @@ class DecisionOut(BaseModel):
     holdingHorizonBars: int | None
 
 
+class MarketNarrativeOut(BaseModel):
+    summary: str
+    whatHappened: str
+    whatChanged: str
+    direction: str
+    momentum: str
+    volatility: str
+    structureState: str
+    mtfState: str
+    expectation: str
+    invalidation: list[str]
+    uncertainty: float
+    observations: list[str]
+
+
+class IndependentLevelsOut(BaseModel):
+    entryType: Literal["market", "limit"]
+    entryPrice: DecimalStr | None
+    entryZone: dict[Literal["low", "high"], DecimalStr]
+    stopLoss: DecimalStr
+    takeProfits: list[DecimalStr] = Field(min_length=1)
+    rewardRisk: DecimalStr
+    holdingHorizonBars: int = Field(gt=0)
+    holdingHorizonMinutes: int = Field(gt=0)
+    expiresAt: datetime
+
+
+class IndependentDecisionOut(BaseModel):
+    """An independently generated trade decision.
+
+    This is not a rule signal and not a calibrated probability. ``calibrated``
+    is always false and ``experimental`` is always true until a model passes
+    the existing promotion gates; the level fields are independently derived
+    from volatility and structure, never copied from SMC zones.
+    """
+
+    predictionId: str = Field(min_length=8)
+    source: Literal["independent_ai"] = "independent_ai"
+    action: Literal["BUY", "SELL", "NO_TRADE"]
+    direction: Literal["BUY", "SELL", "NONE"]
+    confidence: float = Field(ge=0, le=1)
+    calibrated: Literal[False] = False
+    experimental: Literal[True] = True
+    modelVersion: str | None = None
+    bias: float
+    agreement: float
+    engines: list[str]
+    regime: str
+    narrative: MarketNarrativeOut
+    levels: IndependentLevelsOut | None = None
+    reasons: list[str]
+    contradictions: list[str]
+    vetoes: list[str]
+    invalidation: list[str]
+    supportingEvidence: list[str]
+    features: dict[str, float]
+    featureSchemaVersion: str
+    dataTimestamp: datetime
+    limitations: list[str]
+
+
 class Timings(BaseModel):
     total: float
     features: float
@@ -339,6 +400,7 @@ class AnalysisResponse(BaseModel):
     engines: list[EngineAssessmentOut] = Field(default_factory=list)
     regimeIntelligence: RegimeIntelligenceOut | None = None
     decision: DecisionOut | None = None
+    independent: IndependentDecisionOut | None = None
 
 
 class ModelEvaluation(BaseModel):

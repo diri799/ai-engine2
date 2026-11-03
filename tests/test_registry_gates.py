@@ -107,3 +107,26 @@ def test_rollback_records_the_previous_version(artifact_dir: Path) -> None:
     assert event["fromVersion"] == "first"
     assert event["toVersion"] == "second"
     assert [item["toVersion"] for item in registry.latest_history()] == ["second", "first"]
+
+
+def test_set_active_refuses_an_independent_family_model(artifact_dir: Path) -> None:
+    entry = _entry("indep", {"all": True, "auc": True, "brier": True})
+    entry["modelFamily"] = "independent"
+    entry["featureSchemaVersion"] = "independent-features-v1"
+    _write(artifact_dir, [entry])
+
+    with pytest.raises(ValueError, match="independent family"):
+        registry.set_active("indep")
+    assert registry.active_version() is None
+    assert registry.latest_history() == []
+
+
+def test_set_active_refuses_a_model_with_a_stale_feature_schema(artifact_dir: Path) -> None:
+    entry = _entry("stale", {"all": True, "auc": True, "brier": True})
+    entry["featureSchemaVersion"] = "features-v0"
+    _write(artifact_dir, [entry])
+
+    with pytest.raises(ValueError, match="feature schema"):
+        registry.set_active("stale")
+    assert registry.active_version() is None
+    assert registry.latest_history() == []

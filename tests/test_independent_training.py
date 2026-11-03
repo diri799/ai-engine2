@@ -1,0 +1,152 @@
+"""Tests for the independent training path.
+
+Training must evaluate chronologically, register a candidate, and never change
+the active model. The registry itself must refuse to activate an independent
+artifact.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import joblib
+import pandas as pd
+import pytest
+
+from app.config import get_settings
+from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA
+from app.models import registry
+from training.train_independent import ACTIVATION_BLOCK, run
+
+START = pd.Timestamp("2026-01-05T00:00:00+00:00")
+
+
+@pytest.fixture
+def artifact_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    target = tmp_path / "artifacts"
+    target.mkdir()
+    monkeypatch.setenv("ARTIFACT_DIR", str(target))
+    get_settings.cache_clear()
+    yield target
+    get_settings.cache_clear()
+
+
+def _dataset(
+    root: Path,
+    *,
+    samples: int = 240,
+    name: str = "dsi-fixture",
+    model_family: str = "independent",
+    feature_schema: str = FEATURE_SCHEMA,
+) -> Path:
+    rows: list[dict[str, object]] = []
+    for index in range(samples):
+        label = 1 if (index * 37) % 100 < 50 else 0
+        row: dict[str, object] = {
+            "pair": "EUR/USD",
+            "timeframe": "1h",
+            "signalTime": (START + pd.Timedelta(hours=index)).isoformat(),
+            "horizonBars": 12,
+            "horizonMinutes": 720,
+            "label": label,
+        }
+        for position, feature in enumerate(FEATURE_NAMES):
+            # A learnable signal in ret_1 plus deterministic, bounded noise so
+            # the estimator and the calibrator both see two classes.
+            if feature == "ret_1":
+                row[feature] = 0.01 if label else -0.01
+            else:
+                row[feature] = ((index * 31 + position * 17) % 97) / 97.0 - 0.5
+        rows.append(row)
+
+    datasets = root / "datasets"
+    datasets.mkdir(parents=True, exist_ok=True)
+    path = datasets / f"{name}.csv.gz"
+    pd.DataFrame(rows).to_csv(path, index=False)
+    path.with_suffix("").with_suffix(".meta.json").write_text(
+        json.dumps(
+            {
+                "version": name,
+                "modelFamily": model_family,
+                "featureSchemaVersion": feature_schema,
+                "sampleCount": samples,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_training_registers_a_blocked_candidate_and_never_activates(
+    artifact_dir: Path,
+) -> None:
+    path = _dataset(artifact_dir)
+
+    result = run(path, model_type="logistic", horizon=12)
+
+    version = result["version"]
+    assert version.startswith("ind-model-")
+
+    entry = registry.find_model(version)
+    assert entry is not None
+    assert entry["modelFamily"] == "independent"
+    assert entry["predictionSource"] == "INDEPENDENT_AI"
+    assert entry["featureSchemaVersion"] == FEATURE_SCHEMA
+    assert entry["activationBlocked"] is True
+    assert entry["activationBlockedReason"] == ACTIVATION_BLOCK
+    assert "all" in entry["promotionGates"]
+
+    # Training must never change live behaviour.
+    assert registry.active_version() is None
+
+    assert result["decision"]["promoted"] is False
+    assert result["decision"]["activationBlocked"] is True
+    assert result["gates"]["all"] == entry["promotionGates"]["all"]
+
+    artifact = joblib.load(artifact_dir / "models" / f"{version}.joblib")
+    assert artifact["feature_names"] == list(FEATURE_NAMES)
+    assert artifact["feature_schema_version"] == FEATURE_SCHEMA
+    assert artifact["model_family"] == "independent"
+    assert artifact["activation_blocked"] is True
+
+    report = Path(str(result["report"]))
+    assert report.is_file()
+    payload = json.loads(report.read_text(encoding="utf-8"))
+    assert payload["modelFamily"] == "independent"
+    assert payload["decision"]["promoted"] is False
+
+
+def test_an_independent_candidate_cannot_be_activated(artifact_dir: Path) -> None:
+    result = run(_dataset(artifact_dir), model_type="logistic", horizon=12)
+
+    with pytest.raises(ValueError, match="independent family"):
+        registry.set_active(str(result["version"]))
+    assert registry.active_version() is None
+    assert registry.latest_history() == []
+
+
+def test_training_rejects_a_non_independent_dataset(artifact_dir: Path) -> None:
+    path = _dataset(artifact_dir, model_family="smc")
+
+    with pytest.raises(SystemExit, match="not an independent model dataset"):
+        run(path, model_type="logistic", horizon=12)
+
+
+def test_training_rejects_a_feature_schema_mismatch(artifact_dir: Path) -> None:
+    path = _dataset(artifact_dir, feature_schema="independent-features-v0")
+
+    with pytest.raises(SystemExit, match="feature schema"):
+        run(path, model_type="logistic", horizon=12)
+
+
+def test_training_rejects_a_dataset_without_labels_from_both_classes(
+    artifact_dir: Path,
+) -> None:
+    path = _dataset(artifact_dir)
+    frame = pd.read_csv(path)
+    frame["label"] = 1
+    frame.to_csv(path, index=False)
+
+    with pytest.raises(SystemExit, match="single class"):
+        run(path, model_type="logistic", horizon=12)

@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from app.config import get_settings
+from app.config import FEATURE_SCHEMA_VERSION, get_settings
 
 _LOCK = threading.RLock()
 
@@ -150,6 +150,17 @@ def set_active(version: str | None, *, reason: str | None = None) -> dict[str, A
             )
             if entry is None:
                 raise KeyError(f"Unknown model version {version}")
+            if entry.get("modelFamily") == "independent":
+                raise ValueError(
+                    f"Model {version} belongs to the independent family and cannot be "
+                    "activated until the independent inference path is wired and reviewed"
+                )
+            if entry.get("featureSchemaVersion") != FEATURE_SCHEMA_VERSION:
+                raise ValueError(
+                    f"Model {version} uses feature schema "
+                    f"{entry.get('featureSchemaVersion')!r}, but the engine serves "
+                    f"{FEATURE_SCHEMA_VERSION!r}"
+                )
             blockers = promotion_blockers(entry)
             if blockers:
                 raise ValueError(

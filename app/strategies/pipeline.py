@@ -45,6 +45,7 @@ from app.engines.technique_engine import analyse_techniques
 from app.features.feature_builder import build_features
 from app.features.indicators import add_indicators, format_price, session_for, snapshot
 from app.features.market_structure import MarketStructure, analyse
+from app.independent import decide_independent
 from app.models.inference import model_service
 from app.strategies.candidates import Candidate, generate
 from app.strategies.filters import apply_filters
@@ -238,6 +239,23 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResponse:
         quality=prepared.quality,
         atr=structure.atr_last,
     )
+    independent = decide_independent(
+        request_id=request.requestId,
+        frame=target,
+        higher_frames={
+            htf.value: enriched[htf] for htf in htf_timeframes
+        }
+        or None,
+        structure=structure,
+        regime=regime_intelligence,
+        assessments=engines,
+        quality=prepared.quality,
+        pair=request.pair,
+        timeframe=request.timeframe,
+        expiry_minutes=request.strategy.expiryMinutes,
+        max_spread_pips=request.strategy.maxSpreadPips,
+        spread_pips=spread,
+    )
     chosen = decision.candidate if decision.traded else None
 
     signal: SignalPayload | None = None
@@ -375,4 +393,5 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResponse:
         engines=[engine.as_dict() for engine in engines],
         regimeIntelligence=regime_intelligence.as_dict(),
         decision=decision.as_dict(),
+        independent=independent.as_dict(),
     )

@@ -69,6 +69,85 @@ def make_frame(rows: list[tuple[float, float, float, float]]) -> pd.DataFrame:
     return frame
 
 
+_TIMEFRAME_HOURS = {"5m": 1 / 12, "15m": 0.25, "1h": 1.0, "4h": 4.0, "1d": 24.0}
+
+
+def candles_from_closes(
+    closes: list[float],
+    *,
+    step_hours: float = 1.0,
+    base: datetime = BASE,
+) -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    previous = closes[0]
+    for index, close in enumerate(closes):
+        noise = ((index * 2654435761) % 1000) / 1000.0
+        reach = abs(close - previous) * 0.5 + 0.00015
+        rows.append(
+            {
+                "time": (base + timedelta(hours=index * step_hours)).isoformat(),
+                "open": f"{previous:.5f}",
+                "high": f"{max(previous, close) + reach * (1.0 + 0.6 * noise):.5f}",
+                "low": f"{min(previous, close) - reach * (1.6 - 0.6 * noise):.5f}",
+                "close": f"{close:.5f}",
+                "complete": True,
+            }
+        )
+        previous = close
+    return rows
+
+
+def request_from_closes(
+    closes: list[float],
+    *,
+    pair: str = "EUR/USD",
+    timeframe: str = "1h",
+    extra_candles: dict[str, list[float]] | None = None,
+    spread_pips: str = "0.5",
+    min_setup_score: float = 40,
+    as_of: datetime | None = None,
+) -> dict:
+    """Build a valid analysis request where each timeframe is a close series."""
+    step = _TIMEFRAME_HOURS[timeframe]
+    candles: dict[str, list[dict[str, object]]] = {
+        timeframe: candles_from_closes(closes, step_hours=step)
+    }
+    for other, other_closes in (extra_candles or {}).items():
+        candles[other] = candles_from_closes(
+            other_closes, step_hours=_TIMEFRAME_HOURS[other]
+        )
+    return {
+        "schemaVersion": "1.0.0",
+        "requestId": "independent-test",
+        "pair": pair,
+        "timeframe": timeframe,
+        "asOf": (as_of or (BASE + timedelta(hours=len(closes) * step))).isoformat(),
+        "candles": candles,
+        "strategy": {
+            "version": "smc-hybrid-1.0.0",
+            "minRewardRisk": 1.5,
+            "minSetupScore": min_setup_score,
+            "expiryMinutes": 240,
+            "maxSpreadPips": 2,
+            "setupTypes": [
+                "bos_continuation",
+                "choch_reversal",
+                "liquidity_sweep_reversal",
+                "order_block_reaction",
+                "fvg_retracement",
+            ],
+        },
+        "context": {"spreadPips": spread_pips},
+    }
+
+
+def trending_closes(count: int = 260, *, drift: float = 0.0006, start: float = 1.10) -> list[float]:
+    return [
+        start + drift * index + 0.0006 * math.sin(2 * math.pi * index / 20)
+        for index in range(count)
+    ]
+
+
 def candle(open_time: datetime, price: float, complete: bool = True, spread: float = 0.001):
     return {
         "time": open_time.isoformat(),
