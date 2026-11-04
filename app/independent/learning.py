@@ -1,0 +1,780 @@
+"""Outcome-driven learning for the independent path.
+
+The learning loop is intentionally narrow and evidence-gated. Verified
+outcomes are ingested idempotently by prediction id, summarised by pair,
+timeframe, regime, direction and session, and turned into insights only when
+a scope has enough decisive results. Adaptations are then derived from the
+weak scopes and applied through :mod:`app.independent.policy`, which can only
+withhold a scope or raise a threshold.
+
+Nothing here changes a probability, a price or a level, and no candidate model
+is promoted. A candidate artifact still has to pass the existing chronological
+promotion gates, and the registry refuses to activate independent-family
+models at all.
+
+The outcome store lives in the artifact directory. Because it can be rebuilt
+from the backend's durable prediction/outcome tables, re-ingestion after a
+restart is safe and produces the same report.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from app.independent.policy import (
+    MAX_BIAS_FLOOR,
+    MAX_CONFIDENCE_FLOOR,
+    MIN_BIAS_FLOOR,
+    MIN_CONFIDENCE_FLOOR,
+    IndependentPolicy,
+    load_policy,
+    policy_store_dir,
+    save_policy,
+)
+
+#: Decisive outcomes required before any weakness or strength may be reported.
+MIN_EVIDENCE = 20
+#: Decisive outcomes required before a pair or regime may be withheld.
+MIN_ADAPTATION_EVIDENCE = 30
+#: Decisive outcomes required before a performance drift is reported.
+MIN_DRIFT_EVIDENCE = 30
+#: A scope is weak when either of these holds and the sample gate is met.
+WEAK_WIN_RATE = 0.40
+WEAK_EXPECTANCY_R = -0.15
+#: A scope is strong only when both hold and the sample gate is met.
+STRONG_WIN_RATE = 0.55
+STRONG_EXPECTANCY_R = 0.15
+#: Recent expectancy must trail the prior window by this much to flag drift.
+DRIFT_EXPECTANCY_DROP = 0.25
+#: Maximum insights kept in one report, strongest evidence first.
+MAX_INSIGHTS = 12
+
+DECISIVE_STATUSES = ("TARGET_REACHED", "STOP_REACHED")
+TERMINAL_STATUSES = (
+    "TARGET_REACHED",
+    "STOP_REACHED",
+    "EXPIRED",
+    "INVALIDATED",
+    "AMBIGUOUS",
+)
+
+_LOCK = threading.RLock()
+
+
+@dataclass(frozen=True)
+class VerifiedOutcome:
+    prediction_id: str
+    pair: str
+    timeframe: str
+    direction: str
+    action: str
+    regime: str
+    session: str | None
+    status: str
+    realized_r: float | None
+    resolved_at: str | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "predictionId": self.prediction_id,
+            "pair": self.pair,
+            "timeframe": self.timeframe,
+            "direction": self.direction,
+            "action": self.action,
+            "regime": self.regime,
+            "session": self.session,
+            "status": self.status,
+            "realizedR": self.realized_r,
+            "resolvedAt": self.resolved_at,
+        }
+
+
+def parse_outcome(payload: dict[str, Any]) -> VerifiedOutcome:
+    """Validate one outcome. Unknown statuses are rejected, not guessed."""
+    if not isinstance(payload, dict):
+        raise ValueError("outcome must be an object")
+    prediction_id = str(payload.get("predictionId") or "").strip()
+    if not prediction_id:
+        raise ValueError("predictionId is required")
+    status = str(payload.get("status") or "").strip().upper()
+    if status not in TERMINAL_STATUSES:
+        raise ValueError(f"unsupported outcome status {status!r}")
+    direction = str(payload.get("direction") or "NONE").strip().upper()
+    if direction not in {"BUY", "SELL", "NONE"}:
+        raise ValueError(f"unsupported direction {direction!r}")
+    action = str(payload.get("action") or "NO_TRADE").strip().upper()
+    if action not in {"BUY", "SELL", "NO_TRADE", "WAIT"}:
+        raise ValueError(f"unsupported action {action!r}")
+    raw_r = payload.get("realizedR")
+    realized: float | None
+    if raw_r is None:
+        realized = None
+    else:
+        try:
+            realized = float(raw_r)
+        except (TypeError, ValueError) as error:
+            raise ValueError("realizedR must be numeric or null") from error
+        if not math.isfinite(realized):
+            raise ValueError("realizedR must be finite")
+    session = payload.get("session")
+    return VerifiedOutcome(
+        prediction_id=prediction_id,
+        pair=str(payload.get("pair") or "").strip().upper(),
+        timeframe=str(payload.get("timeframe") or "").strip(),
+        direction=direction,
+        action=action,
+        regime=str(payload.get("regime") or "unknown").strip(),
+        session=str(session).strip() if session else None,
+        status=status,
+        realized_r=realized,
+        resolved_at=str(payload.get("resolvedAt")) if payload.get("resolvedAt") else None,
+    )
+
+
+@dataclass(frozen=True)
+class ScopeStat:
+    scope: str
+    key: str
+    sample: int
+    actionable: int
+    decisive: int
+    wins: int
+    losses: int
+    win_rate: float | None
+    expectancy_r: float | None
+    total_r: float | None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "scope": self.scope,
+            "key": self.key,
+            "sample": self.sample,
+            "actionable": self.actionable,
+            "decisive": self.decisive,
+            "wins": self.wins,
+            "losses": self.losses,
+            "winRate": self.win_rate,
+            "expectancyR": self.expectancy_r,
+            "totalR": self.total_r,
+        }
+
+    @classmethod
+    def from_dict(cls, entry: dict[str, Any]) -> "ScopeStat":
+        return cls(
+            scope=str(entry["scope"]),
+            key=str(entry["key"]),
+            sample=int(entry["sample"]),
+            actionable=int(entry["actionable"]),
+            decisive=int(entry["decisive"]),
+            wins=int(entry["wins"]),
+            losses=int(entry["losses"]),
+            win_rate=entry.get("winRate"),
+            expectancy_r=entry.get("expectancyR"),
+            total_r=entry.get("totalR"),
+        )
+
+
+def _mean(values: list[float]) -> float | None:
+    if not values:
+        return None
+    return round(sum(values) / len(values), 4)
+
+
+def _stat(scope: str, key: str, rows: list[VerifiedOutcome]) -> ScopeStat:
+    decisive_rows = [row for row in rows if row.status in DECISIVE_STATUSES]
+    wins = sum(1 for row in decisive_rows if row.status == "TARGET_REACHED")
+    losses = sum(1 for row in decisive_rows if row.status == "STOP_REACHED")
+    results = [row.realized_r for row in rows if row.realized_r is not None]
+    decisive = wins + losses
+    return ScopeStat(
+        scope=scope,
+        key=key,
+        sample=len(rows),
+        actionable=sum(1 for row in rows if row.action not in {"NO_TRADE", "WAIT"}),
+        decisive=decisive,
+        wins=wins,
+        losses=losses,
+        win_rate=round(wins / decisive, 4) if decisive else None,
+        expectancy_r=_mean(results),
+        total_r=round(sum(results), 4) if results else None,
+    )
+
+
+def _group(rows: Iterable[VerifiedOutcome], scope: str, key_fn) -> list[ScopeStat]:
+    buckets: dict[str, list[VerifiedOutcome]] = {}
+    for row in rows:
+        key = key_fn(row)
+        if not key:
+            continue
+        buckets.setdefault(key, []).append(row)
+    return [_stat(scope, key, bucket) for key, bucket in sorted(buckets.items())]
+
+
+def summarise(records: Iterable[VerifiedOutcome]) -> dict[str, Any]:
+    rows = [row for row in records if row.status in TERMINAL_STATUSES]
+    actionable = [row for row in rows if row.action not in {"NO_TRADE", "WAIT"}]
+    return {
+        "overall": _stat("overall", "all", rows).as_dict(),
+        "byPair": [stat.as_dict() for stat in _group(rows, "pair", lambda row: row.pair)],
+        "byTimeframe": [
+            stat.as_dict() for stat in _group(rows, "timeframe", lambda row: row.timeframe)
+        ],
+        "byRegime": [
+            stat.as_dict() for stat in _group(rows, "regime", lambda row: row.regime)
+        ],
+        "byDirection": [
+            stat.as_dict()
+            for stat in _group(
+                actionable,
+                "direction",
+                lambda row: row.direction if row.direction in {"BUY", "SELL"} else None,
+            )
+        ],
+        "bySession": [
+            stat.as_dict()
+            for stat in _group(
+                actionable, "session", lambda row: row.session or "unknown"
+            )
+        ],
+        "declined": sum(1 for row in rows if row.action in {"NO_TRADE", "WAIT"}),
+        "outcomeCount": len(rows),
+    }
+
+
+def _fingerprint(*parts: object) -> str:
+    raw = "|".join(str(part) for part in parts)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def _evidence_window(rows: list[VerifiedOutcome]) -> tuple[str | None, str | None]:
+    stamps = sorted(row.resolved_at for row in rows if row.resolved_at)
+    if not stamps:
+        return None, None
+    return stamps[0], stamps[-1]
+
+
+def _insight(
+    *,
+    kind: str,
+    scope: str,
+    key: str,
+    summary: str,
+    stat: ScopeStat,
+    rows: list[VerifiedOutcome],
+    severity: float,
+) -> dict[str, Any]:
+    start, end = _evidence_window(rows)
+    return {
+        "fingerprint": _fingerprint(kind, scope, key),
+        "kind": kind,
+        "scope": scope,
+        "key": key,
+        "summary": summary,
+        "sampleSize": stat.sample,
+        "decisive": stat.decisive,
+        "winRate": stat.win_rate,
+        "expectancyR": stat.expectancy_r,
+        "evidenceStart": start,
+        "evidenceEnd": end,
+        "severity": round(severity, 4),
+    }
+
+
+def _scope_rows(rows: list[VerifiedOutcome], scope: str, key: str) -> list[VerifiedOutcome]:
+    selectors = {
+        "pair": lambda row: row.pair,
+        "timeframe": lambda row: row.timeframe,
+        "regime": lambda row: row.regime,
+        "session": lambda row: row.session or "unknown",
+        "direction": lambda row: row.direction,
+    }
+    selector = selectors[scope]
+    return [row for row in rows if selector(row) == key]
+
+
+def _is_weak(stat: ScopeStat) -> bool:
+    if stat.decisive < MIN_EVIDENCE or stat.win_rate is None:
+        return False
+    expectancy = stat.expectancy_r
+    return stat.win_rate <= WEAK_WIN_RATE or (
+        expectancy is not None and expectancy <= WEAK_EXPECTANCY_R
+    )
+
+
+def _is_strong(stat: ScopeStat) -> bool:
+    if stat.decisive < MIN_EVIDENCE or stat.win_rate is None:
+        return False
+    expectancy = stat.expectancy_r
+    return stat.win_rate >= STRONG_WIN_RATE and (
+        expectancy is not None and expectancy >= STRONG_EXPECTANCY_R
+    )
+
+
+def _drift_insight(rows: list[VerifiedOutcome]) -> dict[str, Any] | None:
+    resolved = [row for row in rows if row.realized_r is not None and row.resolved_at]
+    resolved.sort(key=lambda row: row.resolved_at or "")
+    decisive = [row for row in resolved if row.status in DECISIVE_STATUSES]
+    if len(decisive) < MIN_DRIFT_EVIDENCE:
+        return None
+    recent_size = max(10, len(decisive) // 3)
+    recent = decisive[-recent_size:]
+    prior = decisive[:-recent_size]
+    if len(prior) < MIN_EVIDENCE:
+        return None
+    recent_r = _mean([row.realized_r for row in recent if row.realized_r is not None])
+    prior_r = _mean([row.realized_r for row in prior if row.realized_r is not None])
+    if recent_r is None or prior_r is None:
+        return None
+    if recent_r > prior_r - DRIFT_EXPECTANCY_DROP or recent_r >= 0:
+        return None
+    start, end = _evidence_window(recent)
+    return {
+        "fingerprint": _fingerprint("PERFORMANCE_DRIFT", "overall", "all", round(recent_r, 2)),
+        "kind": "PERFORMANCE_DRIFT",
+        "scope": "overall",
+        "key": "all",
+        "summary": (
+            f"Expectancy over the last {len(recent)} decisive outcomes is {recent_r:+.2f}R, "
+            f"against {prior_r:+.2f}R over the prior {len(prior)}. Performance is deteriorating."
+        ),
+        "sampleSize": len(recent) + len(prior),
+        "decisive": len(recent) + len(prior),
+        "winRate": None,
+        "expectancyR": recent_r,
+        "evidenceStart": start,
+        "evidenceEnd": end,
+        "severity": round(abs(prior_r - recent_r), 4),
+    }
+
+
+def derive_insights(records: Iterable[VerifiedOutcome]) -> list[dict[str, Any]]:
+    rows = [row for row in records if row.status in TERMINAL_STATUSES]
+    summary = summarise(rows)
+    overall = summary["overall"]
+    if overall["decisive"] < MIN_EVIDENCE:
+        return [
+            {
+                "fingerprint": _fingerprint("INSUFFICIENT_EVIDENCE", "overall", "all"),
+                "kind": "INSUFFICIENT_EVIDENCE",
+                "scope": "overall",
+                "key": "all",
+                "summary": (
+                    f"Only {overall['decisive']} decisive outcomes are recorded. "
+                    f"{MIN_EVIDENCE} are required before strengths or weaknesses are reported."
+                ),
+                "sampleSize": overall["sample"],
+                "decisive": overall["decisive"],
+                "winRate": overall["winRate"],
+                "expectancyR": overall["expectancyR"],
+                "evidenceStart": None,
+                "evidenceEnd": None,
+                "severity": 0.0,
+            }
+        ]
+
+    insights: list[dict[str, Any]] = []
+    for scope, bucket_key in (
+        ("pair", "byPair"),
+        ("timeframe", "byTimeframe"),
+        ("regime", "byRegime"),
+        ("session", "bySession"),
+    ):
+        for entry in summary[bucket_key]:
+            stat = ScopeStat.from_dict(entry)
+            scope_rows = _scope_rows(rows, scope, stat.key)
+            if _is_weak(stat):
+                insights.append(
+                    _insight(
+                        kind=f"{scope.upper()}_WEAK",
+                        scope=scope,
+                        key=stat.key,
+                        summary=(
+                            f"{stat.key} has {stat.wins}W/{stat.losses}L "
+                            f"({stat.win_rate:.0%} of {stat.decisive} decisive outcomes) "
+                            f"with expectancy {stat.expectancy_r:+.2f}R."
+                        )
+                        if stat.win_rate is not None and stat.expectancy_r is not None
+                        else f"{stat.key} shows weak measured results.",
+                        stat=stat,
+                        rows=scope_rows,
+                        severity=abs(stat.expectancy_r or 0.0)
+                        + (1.0 - (stat.win_rate or 0.0)),
+                    )
+                )
+            elif _is_strong(stat):
+                insights.append(
+                    _insight(
+                        kind=f"{scope.upper()}_STRONG",
+                        scope=scope,
+                        key=stat.key,
+                        summary=(
+                            f"{stat.key} has {stat.wins}W/{stat.losses}L "
+                            f"({stat.win_rate:.0%} of {stat.decisive} decisive outcomes) "
+                            f"with expectancy {stat.expectancy_r:+.2f}R."
+                        )
+                        if stat.win_rate is not None and stat.expectancy_r is not None
+                        else f"{stat.key} shows measured strength.",
+                        stat=stat,
+                        rows=scope_rows,
+                        severity=(stat.expectancy_r or 0.0) + (stat.win_rate or 0.0),
+                    )
+                )
+
+    by_direction = {entry["key"]: ScopeStat.from_dict(entry) for entry in summary["byDirection"]}
+    buy = by_direction.get("BUY")
+    sell = by_direction.get("SELL")
+    if (
+        buy is not None
+        and sell is not None
+        and buy.decisive >= MIN_EVIDENCE
+        and sell.decisive >= MIN_EVIDENCE
+        and buy.win_rate is not None
+        and sell.win_rate is not None
+        and abs(buy.win_rate - sell.win_rate) >= 0.20
+    ):
+        stronger, weaker = (buy, sell) if buy.win_rate >= sell.win_rate else (sell, buy)
+        insights.append(
+            _insight(
+                kind="DIRECTION_DIFFERENCE",
+                scope="direction",
+                key=stronger.key,
+                summary=(
+                    f"{stronger.key} decisions win {stronger.win_rate:.0%} of "
+                    f"{stronger.decisive} decisive outcomes, while {weaker.key} wins "
+                    f"{weaker.win_rate:.0%} of {weaker.decisive}."
+                ),
+                stat=stronger,
+                rows=_scope_rows(rows, "direction", stronger.key),
+                severity=abs(stronger.win_rate - weaker.win_rate),
+            )
+        )
+
+    drift = _drift_insight(rows)
+    if drift is not None:
+        insights.append(drift)
+
+    if not insights:
+        insights.append(
+            {
+                "fingerprint": _fingerprint("NO_EDGE_FOUND", "overall", "all"),
+                "kind": "NO_EDGE_FOUND",
+                "scope": "overall",
+                "key": "all",
+                "summary": (
+                    f"{overall['decisive']} decisive outcomes are recorded. No scope "
+                    "passes the evidence bars for a strength or a weakness yet."
+                ),
+                "sampleSize": overall["sample"],
+                "decisive": overall["decisive"],
+                "winRate": overall["winRate"],
+                "expectancyR": overall["expectancyR"],
+                "evidenceStart": None,
+                "evidenceEnd": None,
+                "severity": 0.0,
+            }
+        )
+
+    insights.sort(key=lambda item: item["severity"], reverse=True)
+    return insights[:MAX_INSIGHTS]
+
+
+def next_policy(
+    records: Iterable[VerifiedOutcome], current: IndependentPolicy
+) -> tuple[IndependentPolicy, list[dict[str, Any]]]:
+    """Derive the next policy. Every field is monotonic: values never loosen."""
+    rows = [row for row in records if row.status in TERMINAL_STATUSES]
+    summary = summarise(rows)
+    overall = ScopeStat.from_dict(summary["overall"])
+
+    new_pairs = list(current.pair_blocks)
+    new_regimes = list(current.regime_blocks)
+    adaptations: list[dict[str, Any]] = []
+
+    for entry in summary["byPair"]:
+        stat = ScopeStat.from_dict(entry)
+        if stat.key in new_pairs or not _is_weak(stat):
+            continue
+        if stat.decisive >= MIN_ADAPTATION_EVIDENCE:
+            new_pairs.append(stat.key)
+            adaptations.append(
+                _adaptation(
+                    kind="BLOCK_PAIR",
+                    scope="pair",
+                    key=stat.key,
+                    from_value="allowed",
+                    to_value="withheld",
+                    stat=stat,
+                )
+            )
+
+    for entry in summary["byRegime"]:
+        stat = ScopeStat.from_dict(entry)
+        if stat.key in new_regimes or not _is_weak(stat):
+            continue
+        if stat.decisive >= MIN_ADAPTATION_EVIDENCE:
+            new_regimes.append(stat.key)
+            adaptations.append(
+                _adaptation(
+                    kind="BLOCK_REGIME",
+                    scope="regime",
+                    key=stat.key,
+                    from_value="allowed",
+                    to_value="withheld",
+                    stat=stat,
+                )
+            )
+
+    target_bias = current.min_bias
+    target_confidence = current.min_confidence
+    if (
+        overall.decisive >= 2 * MIN_EVIDENCE
+        and overall.expectancy_r is not None
+        and overall.expectancy_r <= WEAK_EXPECTANCY_R
+    ):
+        steps = overall.decisive // (2 * MIN_EVIDENCE)
+        target_bias = max(
+            current.min_bias,
+            min(MAX_BIAS_FLOOR, MIN_BIAS_FLOOR + 0.05 * steps),
+        )
+        target_confidence = max(
+            current.min_confidence,
+            min(MAX_CONFIDENCE_FLOOR, MIN_CONFIDENCE_FLOOR + 0.05 * steps),
+        )
+    if (target_bias, target_confidence) != (current.min_bias, current.min_confidence):
+        adaptations.append(
+            {
+                "fingerprint": _fingerprint(
+                    "RAISE_FLOORS",
+                    "overall",
+                    "all",
+                    round(target_bias, 4),
+                    round(target_confidence, 4),
+                ),
+                "kind": "RAISE_FLOORS",
+                "scope": "overall",
+                "key": "all",
+                "fromValue": f"{current.min_bias:.2f}/{current.min_confidence:.2f}",
+                "toValue": f"{target_bias:.2f}/{target_confidence:.2f}",
+                "sampleSize": overall.sample,
+                "decisive": overall.decisive,
+                "expectancyR": overall.expectancy_r,
+                "winRate": overall.win_rate,
+                "reason": (
+                    f"{overall.decisive} decisive outcomes show expectancy "
+                    f"{overall.expectancy_r:+.2f}R, so new entries require stronger evidence."
+                ),
+            }
+        )
+
+    policy = IndependentPolicy(
+        version=current.version,
+        pair_blocks=tuple(new_pairs),
+        regime_blocks=tuple(new_regimes),
+        min_bias=target_bias,
+        min_confidence=target_confidence,
+        derived_from=overall.decisive if adaptations else current.derived_from,
+    )
+    return policy, adaptations
+
+
+def _adaptation(
+    *,
+    kind: str,
+    scope: str,
+    key: str,
+    from_value: str,
+    to_value: str,
+    stat: ScopeStat,
+) -> dict[str, Any]:
+    win_rate = f"{stat.win_rate:.0%}" if stat.win_rate is not None else "unknown"
+    expectancy = f"{stat.expectancy_r:+.2f}R" if stat.expectancy_r is not None else "unknown"
+    return {
+        "fingerprint": _fingerprint(kind, scope, key, to_value),
+        "kind": kind,
+        "scope": scope,
+        "key": key,
+        "fromValue": from_value,
+        "toValue": to_value,
+        "sampleSize": stat.sample,
+        "decisive": stat.decisive,
+        "winRate": stat.win_rate,
+        "expectancyR": stat.expectancy_r,
+        "reason": (
+            f"{key} produced {stat.wins}W/{stat.losses}L ({win_rate}) with expectancy "
+            f"{expectancy} over {stat.decisive} decisive outcomes."
+        ),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Persistent store
+# ---------------------------------------------------------------------------
+
+
+def outcomes_path(directory: Path | None = None) -> Path:
+    return policy_store_dir(directory) / "outcomes.json"
+
+
+def learning_path(directory: Path | None = None) -> Path:
+    return policy_store_dir(directory) / "learning.json"
+
+
+def adaptations_path(directory: Path | None = None) -> Path:
+    return policy_store_dir(directory) / "adaptations.json"
+
+
+def _atomic_write(path: Path, payload: Any) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    os.replace(temporary, path)
+
+
+def _read_json(path: Path, default: Any) -> Any:
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return default
+
+
+def load_outcomes(directory: Path | None = None) -> dict[str, VerifiedOutcome]:
+    raw = _read_json(outcomes_path(directory), {})
+    if not isinstance(raw, dict):
+        return {}
+    outcomes: dict[str, VerifiedOutcome] = {}
+    for key, value in raw.items():
+        try:
+            outcomes[str(key)] = parse_outcome(value)
+        except ValueError:
+            continue
+    return outcomes
+
+
+def load_history(limit: int = 50, directory: Path | None = None) -> list[dict[str, Any]]:
+    raw = _read_json(adaptations_path(directory), [])
+    if not isinstance(raw, list):
+        return []
+    return list(reversed(raw))[: max(0, limit)]
+
+
+def load_report(directory: Path | None = None) -> dict[str, Any]:
+    raw = _read_json(learning_path(directory), {})
+    return raw if isinstance(raw, dict) else {}
+
+
+def _utc_now(now: datetime | None = None) -> str:
+    return (now or datetime.now(timezone.utc)).isoformat()
+
+
+def ingest(
+    incoming: Iterable[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    directory: Path | None = None,
+) -> dict[str, Any]:
+    """Merge verified outcomes idempotently, then recompute learning state.
+
+    A repeated payload for the same prediction changes nothing. A terminal
+    outcome is never replaced by a different terminal outcome; that is counted
+    as a conflict and the original record is kept.
+    """
+    with _LOCK:
+        stored = load_outcomes(directory)
+        accepted = 0
+        unchanged = 0
+        conflicts = 0
+        rejected = 0
+        for payload in incoming:
+            try:
+                outcome = parse_outcome(payload)
+            except ValueError:
+                rejected += 1
+                continue
+            existing = stored.get(outcome.prediction_id)
+            if existing is None:
+                stored[outcome.prediction_id] = outcome
+                accepted += 1
+                continue
+            if existing.status == outcome.status and existing.realized_r == outcome.realized_r:
+                unchanged += 1
+                continue
+            if existing.status in TERMINAL_STATUSES:
+                conflicts += 1
+                unchanged += 1
+                continue
+            stored[outcome.prediction_id] = outcome
+            accepted += 1
+
+        _atomic_write(
+            outcomes_path(directory),
+            {key: value.as_dict() for key, value in stored.items()},
+        )
+
+        records = list(stored.values())
+        summary = summarise(records)
+        insights = derive_insights(records)
+        current = load_policy(directory)
+        policy, adaptations = next_policy(records, current)
+        timestamp = _utc_now(now)
+
+        history = _read_json(adaptations_path(directory), [])
+        if not isinstance(history, list):
+            history = []
+        known = {item.get("fingerprint") for item in history if isinstance(item, dict)}
+        applied: list[dict[str, Any]] = []
+        for adaptation in adaptations:
+            if adaptation["fingerprint"] in known:
+                continue
+            applied.append({**adaptation, "status": "APPLIED", "appliedAt": timestamp})
+            history.append(applied[-1])
+            known.add(adaptation["fingerprint"])
+
+        if applied:
+            policy = IndependentPolicy(
+                version=f"policy-{timestamp[:10]}-{len(history)}",
+                pair_blocks=policy.pair_blocks,
+                regime_blocks=policy.regime_blocks,
+                min_bias=policy.min_bias,
+                min_confidence=policy.min_confidence,
+                derived_from=policy.derived_from,
+            )
+            save_policy(policy, directory)
+            _atomic_write(adaptations_path(directory), history)
+
+        report = {
+            "generatedAt": timestamp,
+            "minEvidence": MIN_EVIDENCE,
+            "minAdaptationEvidence": MIN_ADAPTATION_EVIDENCE,
+            "outcomeCount": overall_count(records),
+            "summary": summary,
+            "insights": insights,
+            "adaptations": [
+                {**adaptation, "status": "APPLIED"}
+                if adaptation["fingerprint"] in {item["fingerprint"] for item in applied}
+                else {**adaptation, "status": "ALREADY_APPLIED"}
+                for adaptation in adaptations
+            ],
+            "policy": policy.as_dict(),
+        }
+        _atomic_write(learning_path(directory), report)
+        return {
+            "ingested": accepted,
+            "unchanged": unchanged,
+            "conflicts": conflicts,
+            "rejected": rejected,
+            "applied": len(applied),
+            "report": report,
+        }
+
+
+def overall_count(records: Iterable[VerifiedOutcome]) -> int:
+    return sum(1 for row in records if row.status in TERMINAL_STATUSES)

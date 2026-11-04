@@ -19,6 +19,7 @@ from app.engines.regime_engine import analyse_regime
 from app.features.indicators import add_indicators, session_for
 from app.features.market_structure import analyse
 from app.independent import decide_independent
+from app.independent.policy import IndependentPolicy
 from app.strategies.pipeline import run_analysis
 from tests.helpers import BASE, request_from_closes, trending_closes
 
@@ -57,7 +58,7 @@ def _assessment(
     )
 
 
-def _decide(payload: dict, assessments: list[EngineAssessment]):
+def _decide(payload: dict, assessments: list[EngineAssessment], policy=None):
     prepared, target, structure, regime, enriched = _prepared(payload)
     higher = {
         timeframe.value: enriched[timeframe]
@@ -77,6 +78,7 @@ def _decide(payload: dict, assessments: list[EngineAssessment]):
         expiry_minutes=240,
         max_spread_pips=2,
         spread_pips=0.5,
+        policy=policy,
     )
 
 
@@ -132,12 +134,12 @@ def test_independent_sell_when_the_rule_path_publishes_nothing():
     assert independent.levels is not None
 
 
-def test_independent_stands_aside_in_choppy_conditions():
+def test_independent_waits_in_choppy_conditions():
     response = run_analysis(AnalysisRequest(**_choppy_payload()))
 
     independent = response.independent
     assert independent is not None
-    assert independent.action == "NO_TRADE"
+    assert independent.action == "WAIT"
     assert independent.levels is None
     assert independent.vetoes
     assert any("uncertain" in veto or "sideways" in veto for veto in independent.vetoes)
@@ -219,14 +221,15 @@ def test_stale_data_blocks_an_independent_trade():
     assert any("Data-quality gate failed" in veto for veto in independent.vetoes)
 
 
-def test_excessive_spread_blocks_an_independent_trade():
+def test_excessive_spread_makes_the_independent_model_wait():
     response = run_analysis(
         AnalysisRequest(**request_from_closes(trending_closes(), spread_pips="9"))
     )
 
     independent = response.independent
     assert independent is not None
-    assert independent.action == "NO_TRADE"
+    assert independent.action == "WAIT"
+    assert independent.levels is None
     assert any("Spread" in veto for veto in independent.vetoes)
 
 
@@ -353,7 +356,7 @@ def test_independent_decision_is_exposed_on_the_analysis_contract():
     response = run_analysis(AnalysisRequest(**_up_payload()))
     dumped = response.model_dump(mode="json")
     assert dumped["independent"]["source"] == "independent_ai"
-    assert dumped["independent"]["action"] in {"BUY", "SELL", "NO_TRADE"}
+    assert dumped["independent"]["action"] in {"BUY", "SELL", "WAIT", "NO_TRADE"}
     assert dumped["independent"]["featureSchemaVersion"] == FEATURE_SCHEMA
 
 
@@ -362,3 +365,60 @@ def test_independent_engines_exclude_rule_techniques():
     independent = response.independent
     assert independent is not None
     assert set(independent.engines) == {"market_structure", "statistical"}
+
+
+# ---------------------------------------------------------------------------
+# Learning policy (conservative adaptation)
+# ---------------------------------------------------------------------------
+
+
+def test_wait_is_a_valid_stand_aside_that_publishes_no_levels():
+    policy = IndependentPolicy(version="test", min_bias=0.60, min_confidence=0.50)
+    decision = _decide(
+        _up_payload(),
+        [
+            _assessment("market_structure", "BUY", 0.1, 0.2),
+            _assessment("statistical", "BUY", 0.1, 0.2),
+        ],
+        policy,
+    )
+
+    assert decision.action == "WAIT"
+    assert decision.direction == "BUY"
+    assert decision.levels is None
+    assert decision.confidence > 0
+    assert any("floor" in veto for veto in decision.vetoes)
+
+
+def test_learning_policy_withholds_a_pair_with_measured_negative_expectancy():
+    policy = IndependentPolicy(version="test", pair_blocks=("EUR/USD",))
+    decision = _decide(
+        _up_payload(),
+        [
+            _assessment("market_structure", "BUY", 0.8, 0.7),
+            _assessment("statistical", "BUY", 0.5, 0.5),
+        ],
+        policy,
+    )
+
+    assert decision.action == "NO_TRADE"
+    assert decision.direction == "NONE"
+    assert decision.levels is None
+    assert any("learning policy" in veto for veto in decision.vetoes)
+
+
+def test_learning_policy_withholds_a_regime_with_measured_negative_expectancy():
+    prepared, _, _, regime, _ = _prepared(_up_payload())
+    policy = IndependentPolicy(version="test", regime_blocks=(regime.label,))
+    decision = _decide(
+        _up_payload(),
+        [
+            _assessment("market_structure", "BUY", 0.8, 0.7),
+            _assessment("statistical", "BUY", 0.5, 0.5),
+        ],
+        policy,
+    )
+
+    assert decision.action == "NO_TRADE"
+    assert decision.levels is None
+    assert any(regime.label in veto for veto in decision.vetoes)

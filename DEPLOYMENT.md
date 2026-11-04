@@ -55,6 +55,27 @@ Keep the service warm with an external pinger hitting `/health` every few
 minutes if cold-start latency is unacceptable. That does not fix ephemeral
 storage.
 
+## Independent learning store (ephemeral)
+
+The independent trader keeps its verified outcomes and derived policy under
+`ARTIFACT_DIR/independent/`. It is service-token protected:
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /independent/learn` | Ingest verified outcomes (max 5000 per call); idempotent by `predictionId` |
+| `GET /independent/learning` | Current report: summary, insights, adaptations, policy version |
+
+The store is computed only from outcomes that arrived with evidence, and the
+policy can only withhold pairs/regimes or raise floors — it never flips
+thresholds randomly and never promotes a model.
+
+`ARTIFACT_DIR` is not durable on the free plan. A restart starts with an empty
+store: `GET /independent/learning` reports `outcomeCount: 0` and
+`policy: policy-default` until the backend re-sends its verified outcomes. The
+backend detects this by comparing counts and re-posts the full verified history
+(idempotent by design), so the recovery is automatic; it does not need a
+persistent disk to be safe.
+
 ## Environment variables
 
 Set in the Render dashboard, never committed:

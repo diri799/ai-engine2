@@ -45,6 +45,7 @@ from app.engines.regime_engine import RegimeIntelligence
 from app.features.indicators import format_price
 from app.features.market_structure import MarketStructure
 from app.independent.features import FEATURE_SCHEMA, IndependentFeatures, extract_features
+from app.independent.policy import DEFAULT_POLICY, IndependentPolicy
 from app.independent.reading import MarketNarrative, build_narrative, direction_score
 
 #: Identifies the transparent scoring model. It is not a trained artifact.
@@ -280,7 +281,12 @@ def decide_independent(
     expiry_minutes: int,
     max_spread_pips: float,
     spread_pips: float | None,
+    policy: IndependentPolicy | None = None,
 ) -> IndependentDecision:
+    policy = policy or DEFAULT_POLICY
+    min_bias = max(MIN_BIAS, policy.min_bias)
+    min_confidence = max(MIN_CONFIDENCE, policy.min_confidence)
+
     features: IndependentFeatures = extract_features(
         frame, structure, regime, higher_frames
     )
@@ -309,58 +315,60 @@ def decide_independent(
     feature_score = direction_score(features) if features.ready else 0.0
     feature_direction = _sign(feature_score)
 
-    vetoes: list[str] = []
+    # Blockers make a decision impossible; waits mean a directional lean
+    # exists but the setup is not yet confirmed. WAIT is a valid outcome and
+    # never carries levels, so it cannot be mistaken for a trade.
+    blockers: list[str] = []
+    waits: list[str] = []
     if not features.ready:
-        vetoes.extend(features.notes or ["Insufficient completed history."])
+        blockers.extend(features.notes or ["Insufficient completed history."])
     if not quality.fresh:
         details = "; ".join(quality.warnings) or "data is stale or incomplete"
-        vetoes.append(f"Data-quality gate failed: {details}")
+        blockers.append(f"Data-quality gate failed: {details}")
     if atr_value <= 0:
-        vetoes.append("ATR is unavailable, so a defensible stop cannot be sized.")
+        blockers.append("ATR is unavailable, so a defensible stop cannot be sized.")
     if last_close <= 0 or not math.isfinite(last_close):
-        vetoes.append("The last close is not a usable price.")
+        blockers.append("The last close is not a usable price.")
     if len(independent_engines) < len(INDEPENDENT_ENGINES):
         missing = sorted(set(INDEPENDENT_ENGINES) - set(engine_names))
-        vetoes.append(
+        blockers.append(
             f"Independent engine(s) {', '.join(missing)} did not report, so consensus "
             "cannot be established."
         )
     if engine_direction == 0 or not any(
         a.direction != "NONE" for a in independent_engines
     ):
-        vetoes.append("The independent engines produced no directional lean.")
+        blockers.append("The independent engines produced no directional lean.")
     if conflicts:
-        vetoes.extend(conflicts)
+        blockers.extend(conflicts)
     if engine_direction != 0 and feature_direction != 0 and engine_direction != feature_direction:
-        vetoes.append(
+        blockers.append(
             "The independent engine consensus and the independent feature reading "
             "point in opposite directions."
         )
-    if feature_direction == 0:
-        vetoes.append("The independent feature reading is directionally neutral.")
     if spread_pips is not None and spread_pips > max_spread_pips:
-        vetoes.append(
+        waits.append(
             f"Spread {spread_pips:.2f} pips exceeds the {max_spread_pips:.2f} pip limit."
         )
 
     direction = "BUY" if engine_direction > 0 else "SELL" if engine_direction < 0 else "NONE"
     if direction != "NONE" and regime.label == "strong_bull" and direction == "SELL":
-        vetoes.append("Counter-trend against a strong bullish regime.")
+        blockers.append("Counter-trend against a strong bullish regime.")
     if direction != "NONE" and regime.label == "strong_bear" and direction == "BUY":
-        vetoes.append("Counter-trend against a strong bearish regime.")
+        blockers.append("Counter-trend against a strong bearish regime.")
     if direction != "NONE":
         efficiency = abs(features.values.get("trend_efficiency_20", 0.0))
         if regime.label == "consolidation":
-            vetoes.append(
+            blockers.append(
                 "The regime is consolidating; independent trades require directional structure."
             )
         if regime.label == "sideways" and efficiency < 0.22:
-            vetoes.append(
+            waits.append(
                 f"The regime is sideways with trend efficiency {efficiency:.2f}; "
-                "the independent model stands aside."
+                "the independent model waits for directional structure."
             )
         if regime.label == "uncertain" and efficiency < 0.30:
-            vetoes.append(
+            waits.append(
                 f"The regime is uncertain and trend efficiency {efficiency:.2f} is too "
                 "low for a directional independent trade."
             )
@@ -370,9 +378,18 @@ def decide_independent(
             and regime.trend_direction != 0
             and _sign(float(regime.trend_direction)) == engine_direction
         ):
-            vetoes.append(
+            waits.append(
                 "A possible reversal against the prevailing direction is flagged; "
-                "the independent model stands aside."
+                "the independent model waits for confirmation."
+            )
+        if pair in policy.pair_blocks:
+            blockers.append(
+                f"The learning policy withholds {pair} after measured negative expectancy."
+            )
+        if regime.label in policy.regime_blocks:
+            blockers.append(
+                f"The learning policy withholds the {regime.label} regime after measured "
+                "negative expectancy."
             )
 
     bias = _clamp(0.5 * engine_bias + 0.5 * feature_score, -1.0, 1.0)
@@ -386,20 +403,24 @@ def decide_independent(
         agreement = 0.5
     else:
         agreement = 0.0
-    if abs(bias) < MIN_BIAS:
-        vetoes.append(
-            f"Independent bias {bias:+.2f} is below the {MIN_BIAS:.2f} floor."
+    if feature_direction == 0:
+        waits.append("The independent feature reading is directionally neutral.")
+    if abs(bias) < min_bias:
+        waits.append(
+            f"Independent bias {bias:+.2f} is below the {min_bias:.2f} floor."
         )
-    if confidence < MIN_CONFIDENCE:
-        vetoes.append(
+    if confidence < min_confidence:
+        waits.append(
             f"Independent confidence {confidence:.2f} is below the "
-            f"{MIN_CONFIDENCE:.2f} floor."
+            f"{min_confidence:.2f} floor."
         )
     if engine_confidence < MIN_ENGINE_CONFIDENCE:
-        vetoes.append(
+        waits.append(
             f"Engine confidence {engine_confidence:.2f} is below the "
             f"{MIN_ENGINE_CONFIDENCE:.2f} floor."
         )
+
+    vetoes = blockers + waits
 
     contradictions = _unique(
         [item for assessment in independent_engines for item in assessment.contradicting]
@@ -434,10 +455,20 @@ def decide_independent(
     )
     reasons.extend(narrative.observations[:3])
 
-    if vetoes or direction == "NONE":
-        action = "NO_TRADE"
+    if blockers or waits or direction == "NONE":
+        action = "NO_TRADE" if blockers or direction == "NONE" else "WAIT"
         invalidation = list(narrative.invalidation)
         limitations = _limitations()
+        if action == "WAIT":
+            reasons.append(
+                f"Independent {direction} setup is not confirmed, so the model waits. "
+                "No entry, stop or target is published."
+            )
+            limitations = [
+                "WAIT is not a trade: no entry, stop or target exists until the "
+                "listed conditions confirm.",
+                *limitations,
+            ]
         if not features.ready:
             limitations = [
                 "No independent trade was generated because history is insufficient."

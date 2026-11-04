@@ -351,7 +351,7 @@ class IndependentDecisionOut(BaseModel):
 
     predictionId: str = Field(min_length=8)
     source: Literal["independent_ai"] = "independent_ai"
-    action: Literal["BUY", "SELL", "NO_TRADE"]
+    action: Literal["BUY", "SELL", "WAIT", "NO_TRADE"]
     direction: Literal["BUY", "SELL", "NONE"]
     confidence: float = Field(ge=0, le=1)
     calibrated: Literal[False] = False

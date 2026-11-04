@@ -46,6 +46,7 @@ from app.features.feature_builder import build_features
 from app.features.indicators import add_indicators, format_price, session_for, snapshot
 from app.features.market_structure import MarketStructure, analyse
 from app.independent import decide_independent
+from app.independent.policy import load_policy
 from app.models.inference import model_service
 from app.strategies.candidates import Candidate, generate
 from app.strategies.filters import apply_filters
@@ -255,6 +256,7 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResponse:
         expiry_minutes=request.strategy.expiryMinutes,
         max_spread_pips=request.strategy.maxSpreadPips,
         spread_pips=spread,
+        policy=load_policy(),
     )
     chosen = decision.candidate if decision.traded else None
 
