@@ -19,10 +19,7 @@ restart is safe and produces the same report.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
-import os
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -39,25 +36,21 @@ from app.independent.policy import (
     policy_store_dir,
     save_policy,
 )
+from app.independent.store import atomic_write, fingerprint, read_json
+from app.independent.thresholds import (
+    DRIFT_EXPECTANCY_DROP,
+    MIN_ADAPTATION_EVIDENCE,
+    MIN_DRIFT_EVIDENCE,
+    MIN_EVIDENCE,
+    STRONG_EXPECTANCY_R,
+    STRONG_WIN_RATE,
+    WEAK_EXPECTANCY_R,
+    WEAK_WIN_RATE,
+)
 
-#: Decisive outcomes required before any weakness or strength may be reported.
-MIN_EVIDENCE = 20
-#: Decisive outcomes required before a pair or regime may be withheld.
-MIN_ADAPTATION_EVIDENCE = 30
-#: Decisive outcomes required before a performance drift is reported.
-MIN_DRIFT_EVIDENCE = 30
-#: A scope is weak when either of these holds and the sample gate is met.
-WEAK_WIN_RATE = 0.40
-WEAK_EXPECTANCY_R = -0.15
-#: A scope is strong only when both hold and the sample gate is met.
-STRONG_WIN_RATE = 0.55
-STRONG_EXPECTANCY_R = 0.15
-#: Recent expectancy must trail the prior window by this much to flag drift.
-DRIFT_EXPECTANCY_DROP = 0.25
-#: Maximum insights kept in one report, strongest evidence first.
 MAX_INSIGHTS = 12
 
-DECISIVE_STATUSES = ("TARGET_REACHED", "STOP_REACHED")
+DECISIVE_STATUSES = ("TARGET_REACHED", "STOP_REACHED", "EXPIRED", "AMBIGUOUS")
 TERMINAL_STATUSES = (
     "TARGET_REACHED",
     "STOP_REACHED",
@@ -81,6 +74,7 @@ class VerifiedOutcome:
     status: str
     realized_r: float | None
     resolved_at: str | None
+    entry_reached: bool = True
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -94,6 +88,7 @@ class VerifiedOutcome:
             "status": self.status,
             "realizedR": self.realized_r,
             "resolvedAt": self.resolved_at,
+            "entryReached": self.entry_reached,
         }
 
 
@@ -125,6 +120,13 @@ def parse_outcome(payload: dict[str, Any]) -> VerifiedOutcome:
         if not math.isfinite(realized):
             raise ValueError("realizedR must be finite")
     session = payload.get("session")
+    raw_entry = payload.get("entryReached")
+    if raw_entry is None:
+        entry_reached = status in {"TARGET_REACHED", "STOP_REACHED"}
+    elif isinstance(raw_entry, bool):
+        entry_reached = raw_entry
+    else:
+        raise ValueError("entryReached must be a boolean or null")
     return VerifiedOutcome(
         prediction_id=prediction_id,
         pair=str(payload.get("pair") or "").strip().upper(),
@@ -136,6 +138,7 @@ def parse_outcome(payload: dict[str, Any]) -> VerifiedOutcome:
         status=status,
         realized_r=realized,
         resolved_at=str(payload.get("resolvedAt")) if payload.get("resolvedAt") else None,
+        entry_reached=entry_reached,
     )
 
 
@@ -151,6 +154,11 @@ class ScopeStat:
     win_rate: float | None
     expectancy_r: float | None
     total_r: float | None
+    not_filled: int = 0
+    loss_stop: int = 0
+    loss_expired: int = 0
+    loss_ambiguous: int = 0
+    scored: int = 0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -164,6 +172,11 @@ class ScopeStat:
             "winRate": self.win_rate,
             "expectancyR": self.expectancy_r,
             "totalR": self.total_r,
+            "notFilled": self.not_filled,
+            "lossStop": self.loss_stop,
+            "lossExpired": self.loss_expired,
+            "lossAmbiguous": self.loss_ambiguous,
+            "scored": self.scored,
         }
 
     @classmethod
@@ -179,6 +192,11 @@ class ScopeStat:
             win_rate=entry.get("winRate"),
             expectancy_r=entry.get("expectancyR"),
             total_r=entry.get("totalR"),
+            not_filled=int(entry.get("notFilled", 0)),
+            loss_stop=int(entry.get("lossStop", 0)),
+            loss_expired=int(entry.get("lossExpired", 0)),
+            loss_ambiguous=int(entry.get("lossAmbiguous", 0)),
+            scored=int(entry.get("scored", 0)),
         )
 
 
@@ -188,23 +206,54 @@ def _mean(values: list[float]) -> float | None:
     return round(sum(values) / len(values), 4)
 
 
+def is_win(row: VerifiedOutcome) -> bool:
+    return row.status == "TARGET_REACHED"
+
+
+def is_loss(row: VerifiedOutcome) -> bool:
+    if row.status == "STOP_REACHED":
+        return True
+    if row.status in {"EXPIRED", "AMBIGUOUS"}:
+        return row.entry_reached
+    return False
+
+
+def is_not_filled(row: VerifiedOutcome) -> bool:
+    if row.status == "INVALIDATED":
+        return True
+    if row.status in {"EXPIRED", "AMBIGUOUS"}:
+        return not row.entry_reached
+    return False
+
+
 def _stat(scope: str, key: str, rows: list[VerifiedOutcome]) -> ScopeStat:
-    decisive_rows = [row for row in rows if row.status in DECISIVE_STATUSES]
-    wins = sum(1 for row in decisive_rows if row.status == "TARGET_REACHED")
-    losses = sum(1 for row in decisive_rows if row.status == "STOP_REACHED")
+    wins = sum(1 for row in rows if is_win(row))
+    loss_stop = sum(1 for row in rows if row.status == "STOP_REACHED")
+    loss_expired = sum(
+        1 for row in rows if row.status == "EXPIRED" and row.entry_reached
+    )
+    loss_ambiguous = sum(
+        1 for row in rows if row.status == "AMBIGUOUS" and row.entry_reached
+    )
+    losses = loss_stop + loss_expired + loss_ambiguous
+    scored = wins + losses
     results = [row.realized_r for row in rows if row.realized_r is not None]
-    decisive = wins + losses
     return ScopeStat(
         scope=scope,
         key=key,
         sample=len(rows),
         actionable=sum(1 for row in rows if row.action not in {"NO_TRADE", "WAIT"}),
-        decisive=decisive,
+        decisive=scored,
         wins=wins,
         losses=losses,
-        win_rate=round(wins / decisive, 4) if decisive else None,
+        win_rate=round(wins / scored, 4) if scored else None,
         expectancy_r=_mean(results),
         total_r=round(sum(results), 4) if results else None,
+        not_filled=sum(1 for row in rows if is_not_filled(row)),
+        loss_stop=loss_stop,
+        loss_expired=loss_expired,
+        loss_ambiguous=loss_ambiguous,
+        scored=scored,
     )
 
 
@@ -249,11 +298,6 @@ def summarise(records: Iterable[VerifiedOutcome]) -> dict[str, Any]:
     }
 
 
-def _fingerprint(*parts: object) -> str:
-    raw = "|".join(str(part) for part in parts)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
-
-
 def _evidence_window(rows: list[VerifiedOutcome]) -> tuple[str | None, str | None]:
     stamps = sorted(row.resolved_at for row in rows if row.resolved_at)
     if not stamps:
@@ -273,7 +317,7 @@ def _insight(
 ) -> dict[str, Any]:
     start, end = _evidence_window(rows)
     return {
-        "fingerprint": _fingerprint(kind, scope, key),
+        "fingerprint": fingerprint(kind, scope, key),
         "kind": kind,
         "scope": scope,
         "key": key,
@@ -337,7 +381,7 @@ def _drift_insight(rows: list[VerifiedOutcome]) -> dict[str, Any] | None:
         return None
     start, end = _evidence_window(recent)
     return {
-        "fingerprint": _fingerprint("PERFORMANCE_DRIFT", "overall", "all", round(recent_r, 2)),
+        "fingerprint": fingerprint("PERFORMANCE_DRIFT", "overall", "all", round(recent_r, 2)),
         "kind": "PERFORMANCE_DRIFT",
         "scope": "overall",
         "key": "all",
@@ -362,7 +406,7 @@ def derive_insights(records: Iterable[VerifiedOutcome]) -> list[dict[str, Any]]:
     if overall["decisive"] < MIN_EVIDENCE:
         return [
             {
-                "fingerprint": _fingerprint("INSUFFICIENT_EVIDENCE", "overall", "all"),
+                "fingerprint": fingerprint("INSUFFICIENT_EVIDENCE", "overall", "all"),
                 "kind": "INSUFFICIENT_EVIDENCE",
                 "scope": "overall",
                 "key": "all",
@@ -464,7 +508,7 @@ def derive_insights(records: Iterable[VerifiedOutcome]) -> list[dict[str, Any]]:
     if not insights:
         insights.append(
             {
-                "fingerprint": _fingerprint("NO_EDGE_FOUND", "overall", "all"),
+                "fingerprint": fingerprint("NO_EDGE_FOUND", "overall", "all"),
                 "kind": "NO_EDGE_FOUND",
                 "scope": "overall",
                 "key": "all",
@@ -551,7 +595,7 @@ def next_policy(
     if (target_bias, target_confidence) != (current.min_bias, current.min_confidence):
         adaptations.append(
             {
-                "fingerprint": _fingerprint(
+                "fingerprint": fingerprint(
                     "RAISE_FLOORS",
                     "overall",
                     "all",
@@ -597,7 +641,7 @@ def _adaptation(
     win_rate = f"{stat.win_rate:.0%}" if stat.win_rate is not None else "unknown"
     expectancy = f"{stat.expectancy_r:+.2f}R" if stat.expectancy_r is not None else "unknown"
     return {
-        "fingerprint": _fingerprint(kind, scope, key, to_value),
+        "fingerprint": fingerprint(kind, scope, key, to_value),
         "kind": kind,
         "scope": scope,
         "key": key,
@@ -631,23 +675,8 @@ def adaptations_path(directory: Path | None = None) -> Path:
     return policy_store_dir(directory) / "adaptations.json"
 
 
-def _atomic_write(path: Path, payload: Any) -> None:
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(temporary, path)
-
-
-def _read_json(path: Path, default: Any) -> Any:
-    if not path.is_file():
-        return default
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return default
-
-
 def load_outcomes(directory: Path | None = None) -> dict[str, VerifiedOutcome]:
-    raw = _read_json(outcomes_path(directory), {})
+    raw = read_json(outcomes_path(directory), {})
     if not isinstance(raw, dict):
         return {}
     outcomes: dict[str, VerifiedOutcome] = {}
@@ -660,14 +689,14 @@ def load_outcomes(directory: Path | None = None) -> dict[str, VerifiedOutcome]:
 
 
 def load_history(limit: int = 50, directory: Path | None = None) -> list[dict[str, Any]]:
-    raw = _read_json(adaptations_path(directory), [])
+    raw = read_json(adaptations_path(directory), [])
     if not isinstance(raw, list):
         return []
     return list(reversed(raw))[: max(0, limit)]
 
 
 def load_report(directory: Path | None = None) -> dict[str, Any]:
-    raw = _read_json(learning_path(directory), {})
+    raw = read_json(learning_path(directory), {})
     return raw if isinstance(raw, dict) else {}
 
 
@@ -714,7 +743,7 @@ def ingest(
             stored[outcome.prediction_id] = outcome
             accepted += 1
 
-        _atomic_write(
+        atomic_write(
             outcomes_path(directory),
             {key: value.as_dict() for key, value in stored.items()},
         )
@@ -726,7 +755,7 @@ def ingest(
         policy, adaptations = next_policy(records, current)
         timestamp = _utc_now(now)
 
-        history = _read_json(adaptations_path(directory), [])
+        history = read_json(adaptations_path(directory), [])
         if not isinstance(history, list):
             history = []
         known = {item.get("fingerprint") for item in history if isinstance(item, dict)}
@@ -748,7 +777,7 @@ def ingest(
                 derived_from=policy.derived_from,
             )
             save_policy(policy, directory)
-            _atomic_write(adaptations_path(directory), history)
+            atomic_write(adaptations_path(directory), history)
 
         report = {
             "generatedAt": timestamp,
@@ -765,7 +794,7 @@ def ingest(
             ],
             "policy": policy.as_dict(),
         }
-        _atomic_write(learning_path(directory), report)
+        atomic_write(learning_path(directory), report)
         return {
             "ingested": accepted,
             "unchanged": unchanged,
