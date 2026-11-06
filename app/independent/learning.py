@@ -684,7 +684,11 @@ def next_policy(
         regime_blocks=tuple(new_regimes),
         min_bias=target_bias,
         min_confidence=target_confidence,
-        derived_from=overall.decisive if adaptations else current.derived_from,
+        derived_from=(
+            max(overall.decisive, current.derived_from)
+            if adaptations
+            else current.derived_from
+        ),
     )
     return policy, adaptations
 

@@ -36,6 +36,27 @@ def _trade(index: int, *, pair: str = "EUR/USD", outcome: str = "LOSS", source: 
     )
 
 
+def _regime_trade(index: int, *, regime: str = "trending_up", outcome: str = "LOSS"):
+    return executed.parse_trade(
+        {
+            "tradeId": f"r-{index}",
+            "predictionId": None,
+            "signalId": None,
+            "source": "MANUAL",
+            "pair": f"PAIR{index}/USD",
+            "direction": "BUY",
+            "regime": regime,
+            "timeframe": None,
+            "outcome": outcome,
+            "outcomeStatus": None,
+            "realizedR": 1.0 if outcome == "WIN" else -1.0,
+            "openedAt": "2026-01-01T00:00:00+00:00",
+            "closedAt": "2026-01-01T01:00:00+00:00",
+            "fingerprint": f"rfp-{index}-{regime}-{outcome}",
+        }
+    )
+
+
 def _verified_summary(wins: int, losses: int, pair: str = "EUR/USD"):
     return {
         "byPair": [
@@ -114,6 +135,51 @@ def test_trade_evidence_never_raises_floors():
     policy, _ = learning.next_policy(records, DEFAULT_POLICY, trades=trades)
     assert policy.min_bias == DEFAULT_POLICY.min_bias
     assert policy.min_confidence == DEFAULT_POLICY.min_confidence
+
+
+def test_journal_adaptations_do_not_reset_derived_from():
+    from app.independent.policy import IndependentPolicy
+
+    current = IndependentPolicy(
+        version="policy-test",
+        pair_blocks=(),
+        regime_blocks=(),
+        min_bias=DEFAULT_POLICY.min_bias,
+        min_confidence=DEFAULT_POLICY.min_confidence,
+        derived_from=45,
+    )
+    trades = [_trade(i) for i in range(MIN_TRADE_ADAPTATION_EVIDENCE)]
+    policy, adaptations = learning.next_policy([], current, trades=trades)
+    assert policy.pair_blocks == ("EUR/USD",)
+    assert any(item.get("source") == "EXECUTED_TRADE" for item in adaptations)
+    assert policy.derived_from == 45
+
+
+def test_weak_regime_trades_withhold_the_regime():
+    trades = [_regime_trade(i) for i in range(MIN_TRADE_ADAPTATION_EVIDENCE)]
+    pairs, regimes, conflicts = executed.trade_block_candidates(
+        trades, {"byPair": [], "byRegime": []}, DEFAULT_POLICY
+    )
+    assert pairs == []
+    assert regimes == ["trending_up"]
+    assert conflicts == []
+
+
+def test_regime_insight_is_emitted():
+    trades = [_regime_trade(i, regime="ranging") for i in range(MIN_TRADE_EVIDENCE_FOR_INSIGHT)]
+    insights = executed.derive_trade_insights(trades, {"byPair": [], "byRegime": []}, DEFAULT_POLICY)
+    assert any(item["kind"] == "EXECUTED_REGIME_WEAK" for item in insights)
+    assert all(item["source"] == "EXECUTED_TRADE" for item in insights)
+
+
+def test_journal_adaptations_include_a_regime_block():
+    trades = [_regime_trade(i) for i in range(MIN_TRADE_ADAPTATION_EVIDENCE)]
+    policy, adaptations = learning.next_policy([], DEFAULT_POLICY, trades=trades)
+    assert "trending_up" in policy.regime_blocks
+    assert any(
+        item["kind"] == "BLOCK_REGIME" and item.get("source") == "EXECUTED_TRADE"
+        for item in adaptations
+    )
 
 
 def test_ingest_persists_trades_and_reports_them(store: Path):
