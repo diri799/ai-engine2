@@ -20,7 +20,12 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from app.api.analysis import require_service_token
 from app.independent import learning
+from app.independent.executed import TRADE_SOURCES
 from app.independent.policy import DEFAULT_POLICY
+from app.independent.thresholds import (
+    MIN_TRADE_ADAPTATION_EVIDENCE,
+    MIN_TRADE_EVIDENCE,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -66,18 +71,30 @@ def learning_state() -> dict[str, Any]:
             "policy": DEFAULT_POLICY.as_dict(),
             "note": "No verified independent outcomes have been ingested yet.",
             "executed": {
+                "overall": {
+                    "scope": "overall",
+                    "key": "all",
+                    "sample": 0,
+                    "wins": 0,
+                    "losses": 0,
+                    "breakeven": 0,
+                    "scored": 0,
+                    "winRate": None,
+                    "expectancyR": None,
+                    "totalR": None,
+                },
                 "count": 0,
                 "wins": 0,
                 "losses": 0,
                 "breakeven": 0,
                 "winRate": None,
                 "expectancyR": None,
-                "minTradeEvidence": 20,
-                "minTradeAdaptationEvidence": 30,
+                "minTradeEvidence": MIN_TRADE_EVIDENCE,
+                "minTradeAdaptationEvidence": MIN_TRADE_ADAPTATION_EVIDENCE,
                 "byPair": [],
                 "byRegime": [],
                 "byDirection": [],
-                "bySource": {"AUTO_TRACKED": 0, "MANUAL": 0},
+                "bySource": {source: 0 for source in TRADE_SOURCES},
                 "insights": [],
                 "conflicts": [],
                 "executedCount": 0,

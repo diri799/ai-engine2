@@ -67,3 +67,28 @@ def test_learning_state_exposes_executed_section(client: TestClient):
     assert body["executedCount"] == 1
     assert body["executed"]["wins"] == 1
     assert body["executed"]["minTradeAdaptationEvidence"] == 30
+
+
+def test_empty_learning_state_matches_the_executed_shape(client: TestClient):
+    response = client.get("/independent/learning", headers=HEADERS)
+    assert response.status_code == 200
+    body = response.json()
+    assert body["executedCount"] == 0
+    assert body["executed"]["overall"]["scored"] == 0
+    assert set(body["executed"]) >= {
+        "overall", "count", "wins", "losses", "breakeven", "winRate",
+        "expectancyR", "minTradeEvidence", "minTradeAdaptationEvidence",
+        "byPair", "byRegime", "byDirection", "bySource", "insights",
+        "conflicts", "executedCount",
+    }
+
+
+def test_malformed_trade_is_counted_not_fatal(client: TestClient):
+    bad = _trade(2)
+    bad["outcome"] = "MAYBE"
+    response = client.post(
+        "/independent/learn", json={"executedTrades": [bad]}, headers=HEADERS
+    )
+    assert response.status_code == 200
+    assert response.json()["tradesRejected"] == 1
+    assert response.json()["tradesIngested"] == 0
