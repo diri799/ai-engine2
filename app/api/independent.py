@@ -28,6 +28,7 @@ router = APIRouter()
 
 class LearnRequest(BaseModel):
     outcomes: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
+    executedTrades: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
 
 
 @router.post(
@@ -36,10 +37,10 @@ class LearnRequest(BaseModel):
     tags=["independent"],
 )
 def learn(request: LearnRequest) -> dict[str, Any]:
-    if not request.outcomes:
-        raise HTTPException(status_code=400, detail="At least one outcome is required")
+    if not request.outcomes and not request.executedTrades:
+        raise HTTPException(status_code=400, detail="At least one outcome or trade is required")
     try:
-        return learning.ingest(request.outcomes)
+        return learning.ingest(request.outcomes, trades=request.executedTrades)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except Exception:  # noqa: BLE001 - never leak internals
@@ -64,5 +65,23 @@ def learning_state() -> dict[str, Any]:
             "history": [],
             "policy": DEFAULT_POLICY.as_dict(),
             "note": "No verified independent outcomes have been ingested yet.",
+            "executed": {
+                "count": 0,
+                "wins": 0,
+                "losses": 0,
+                "breakeven": 0,
+                "winRate": None,
+                "expectancyR": None,
+                "minTradeEvidence": 20,
+                "minTradeAdaptationEvidence": 30,
+                "byPair": [],
+                "byRegime": [],
+                "byDirection": [],
+                "bySource": {"AUTO_TRACKED": 0, "MANUAL": 0},
+                "insights": [],
+                "conflicts": [],
+                "executedCount": 0,
+            },
+            "executedCount": 0,
         }
     return {**report, "history": learning.load_history(limit=20)}
