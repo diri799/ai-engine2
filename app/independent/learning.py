@@ -50,7 +50,6 @@ from app.independent.thresholds import (
 
 MAX_INSIGHTS = 12
 
-DECISIVE_STATUSES = ("TARGET_REACHED", "STOP_REACHED", "EXPIRED", "AMBIGUOUS")
 TERMINAL_STATUSES = (
     "TARGET_REACHED",
     "STOP_REACHED",
@@ -365,7 +364,7 @@ def _is_strong(stat: ScopeStat) -> bool:
 def _drift_insight(rows: list[VerifiedOutcome]) -> dict[str, Any] | None:
     resolved = [row for row in rows if row.realized_r is not None and row.resolved_at]
     resolved.sort(key=lambda row: row.resolved_at or "")
-    decisive = [row for row in resolved if row.status in DECISIVE_STATUSES]
+    decisive = [row for row in resolved if is_win(row) or is_loss(row)]
     if len(decisive) < MIN_DRIFT_EVIDENCE:
         return None
     recent_size = max(10, len(decisive) // 3)
@@ -712,9 +711,11 @@ def ingest(
 ) -> dict[str, Any]:
     """Merge verified outcomes idempotently, then recompute learning state.
 
-    A repeated payload for the same prediction changes nothing. A terminal
-    outcome is never replaced by a different terminal outcome; that is counted
-    as a conflict and the original record is kept.
+    A repeated payload for the same prediction changes nothing. A stored
+    terminal outcome may have only its ``entryReached`` corrected, because rows
+    written before that field existed carry a status-derived default. Any other
+    difference in a terminal outcome (a different status or realized R) is
+    counted as a conflict and the original record is kept.
     """
     with _LOCK:
         stored = load_outcomes(directory)
@@ -733,10 +734,25 @@ def ingest(
                 stored[outcome.prediction_id] = outcome
                 accepted += 1
                 continue
-            if existing.status == outcome.status and existing.realized_r == outcome.realized_r:
+            same_classification = (
+                existing.status == outcome.status
+                and existing.realized_r == outcome.realized_r
+                and existing.entry_reached == outcome.entry_reached
+            )
+            if same_classification:
                 unchanged += 1
                 continue
             if existing.status in TERMINAL_STATUSES:
+                # A pre-change row carries a status-derived entry_reached default.
+                # Permit that one field to be corrected; a different terminal
+                # status or realized_r remains a conflict.
+                if (
+                    existing.status == outcome.status
+                    and existing.realized_r == outcome.realized_r
+                ):
+                    stored[outcome.prediction_id] = outcome
+                    accepted += 1
+                    continue
                 conflicts += 1
                 unchanged += 1
                 continue
