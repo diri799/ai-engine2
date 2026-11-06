@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from app.independent import executed
 from app.independent.policy import (
     MAX_BIAS_FLOOR,
     MAX_CONFIDENCE_FLOOR,
@@ -42,6 +43,7 @@ from app.independent.thresholds import (
     MIN_ADAPTATION_EVIDENCE,
     MIN_DRIFT_EVIDENCE,
     MIN_EVIDENCE,
+    MIN_TRADE_ADAPTATION_EVIDENCE,
     STRONG_EXPECTANCY_R,
     STRONG_WIN_RATE,
     WEAK_EXPECTANCY_R,
@@ -530,7 +532,9 @@ def derive_insights(records: Iterable[VerifiedOutcome]) -> list[dict[str, Any]]:
 
 
 def next_policy(
-    records: Iterable[VerifiedOutcome], current: IndependentPolicy
+    records: Iterable[VerifiedOutcome],
+    current: IndependentPolicy,
+    trades: Iterable[executed.ExecutedTrade] = (),
 ) -> tuple[IndependentPolicy, list[dict[str, Any]]]:
     """Derive the next policy. Every field is monotonic: values never loosen."""
     rows = [row for row in records if row.status in TERMINAL_STATUSES]
@@ -574,6 +578,63 @@ def next_policy(
                     stat=stat,
                 )
             )
+
+    trade_records = list(trades)
+    trade_summary = executed.summarise_trades(trade_records)
+    trade_scores = {
+        (entry_scope, entry["key"]): entry["scored"]
+        for entry_scope, bucket in (("pair", "byPair"), ("regime", "byRegime"))
+        for entry in trade_summary.get(bucket, [])
+    }
+    trade_pairs, trade_regimes, _conflicts = executed.trade_block_candidates(
+        trade_records, summary, current
+    )
+    for key in trade_pairs:
+        if key in new_pairs:
+            continue
+        new_pairs.append(key)
+        adaptations.append(
+            {
+                "fingerprint": fingerprint("BLOCK_PAIR", "pair", key, "journal"),
+                "kind": "BLOCK_PAIR",
+                "scope": "pair",
+                "key": key,
+                "fromValue": "allowed",
+                "toValue": "withheld",
+                "sampleSize": trade_scores.get(("pair", key), 0),
+                "decisive": trade_scores.get(("pair", key), 0),
+                "winRate": None,
+                "expectancyR": None,
+                "reason": (
+                    f"{key} produced weak results across journal trades; "
+                    "verified evidence was insufficient to contradict them."
+                ),
+                "source": "EXECUTED_TRADE",
+            }
+        )
+    for key in trade_regimes:
+        if key in new_regimes:
+            continue
+        new_regimes.append(key)
+        adaptations.append(
+            {
+                "fingerprint": fingerprint("BLOCK_REGIME", "regime", key, "journal"),
+                "kind": "BLOCK_REGIME",
+                "scope": "regime",
+                "key": key,
+                "fromValue": "allowed",
+                "toValue": "withheld",
+                "sampleSize": trade_scores.get(("regime", key), 0),
+                "decisive": trade_scores.get(("regime", key), 0),
+                "winRate": None,
+                "expectancyR": None,
+                "reason": (
+                    f"{key} produced weak results across journal trades; "
+                    "verified evidence was insufficient to contradict them."
+                ),
+                "source": "EXECUTED_TRADE",
+            }
+        )
 
     target_bias = current.min_bias
     target_confidence = current.min_confidence
@@ -706,6 +767,7 @@ def _utc_now(now: datetime | None = None) -> str:
 def ingest(
     incoming: Iterable[dict[str, Any]],
     *,
+    trades: Iterable[dict[str, Any]] = (),
     now: datetime | None = None,
     directory: Path | None = None,
 ) -> dict[str, Any]:
@@ -764,11 +826,15 @@ def ingest(
             {key: value.as_dict() for key, value in stored.items()},
         )
 
+        trade_result = executed.ingest_trades(list(trades), directory)
+        trade_records = list(executed.load_trades(directory).values())
+
         records = list(stored.values())
         summary = summarise(records)
         insights = derive_insights(records)
         current = load_policy(directory)
-        policy, adaptations = next_policy(records, current)
+        trade_insights = executed.derive_trade_insights(trade_records, summary, current)
+        policy, adaptations = next_policy(records, current, trades=trade_records)
         timestamp = _utc_now(now)
 
         history = read_json(adaptations_path(directory), [])
@@ -808,6 +874,16 @@ def ingest(
                 else {**adaptation, "status": "ALREADY_APPLIED"}
                 for adaptation in adaptations
             ],
+            "executed": {
+                **executed.summarise_trades(trade_records),
+                "insights": trade_insights,
+                "conflicts": executed.trade_block_candidates(
+                    trade_records, summary, current
+                )[2],
+                "executedCount": len(trade_records),
+                "minTradeAdaptationEvidence": MIN_TRADE_ADAPTATION_EVIDENCE,
+            },
+            "executedCount": len(trade_records),
             "policy": policy.as_dict(),
         }
         atomic_write(learning_path(directory), report)
@@ -818,6 +894,10 @@ def ingest(
             "rejected": rejected,
             "applied": len(applied),
             "report": report,
+            "tradesIngested": trade_result["ingested"],
+            "tradesUnchanged": trade_result["unchanged"],
+            "tradesUpdated": trade_result["updated"],
+            "tradesRejected": trade_result["rejected"],
         }
 
 

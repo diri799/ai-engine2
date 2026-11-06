@@ -14,7 +14,13 @@ from typing import Any, Iterable
 
 from app.independent.policy import policy_store_dir
 from app.independent.store import atomic_write, read_json
-from app.independent.thresholds import MIN_TRADE_EVIDENCE
+from app.independent.thresholds import (
+    MIN_EVIDENCE,
+    MIN_TRADE_ADAPTATION_EVIDENCE,
+    MIN_TRADE_EVIDENCE,
+    WEAK_EXPECTANCY_R,
+    WEAK_WIN_RATE,
+)
 
 TRADE_OUTCOMES = ("WIN", "LOSS", "BREAKEVEN")
 TRADE_SOURCES = ("AUTO_TRACKED", "MANUAL")
@@ -210,3 +216,124 @@ def summarise_trades(records: Iterable[ExecutedTrade]) -> dict[str, Any]:
             for source in TRADE_SOURCES
         },
     }
+
+
+# ---------------------------------------------------------------------------
+# Conservative policy contribution
+#
+# These functions only ever nominate a *withhold*. They cannot raise or lower a
+# floor, cannot unblock a scope, and see verified outcomes only to defer to
+# them. A conflict is reported, never resolved in favour of the journal.
+# ---------------------------------------------------------------------------
+
+#: Maximum executed-trade insights kept in one report.
+MAX_TRADE_INSIGHTS = 12
+
+
+def _verified_is_strong(verified: dict[str, Any] | None) -> bool:
+    if not verified:
+        return False
+    if int(verified.get("decisive") or 0) < MIN_EVIDENCE:
+        return False
+    win_rate = verified.get("winRate")
+    if win_rate is None:
+        return False
+    expectancy = verified.get("expectancyR")
+    weak = win_rate <= WEAK_WIN_RATE or (
+        expectancy is not None and expectancy <= WEAK_EXPECTANCY_R
+    )
+    return not weak
+
+
+def _trade_is_weak(stat: dict[str, Any]) -> bool:
+    if stat["scored"] < MIN_TRADE_EVIDENCE or stat["winRate"] is None:
+        return False
+    expectancy = stat["expectancyR"]
+    return stat["winRate"] <= WEAK_WIN_RATE or (
+        expectancy is not None and expectancy <= WEAK_EXPECTANCY_R
+    )
+
+
+def trade_block_candidates(
+    trades: list[ExecutedTrade],
+    verified_summary: dict[str, Any],
+    current,
+) -> tuple[list[str], list[str], list[dict[str, Any]]]:
+    summary = summarise_trades(trades)
+    verified_by_pair = {entry["key"]: entry for entry in verified_summary.get("byPair", [])}
+    verified_by_regime = {entry["key"]: entry for entry in verified_summary.get("byRegime", [])}
+
+    pairs: list[str] = []
+    regimes: list[str] = []
+    conflicts: list[dict[str, Any]] = []
+
+    for scope, bucket, existing, verified_map, target in (
+        ("pair", "byPair", current.pair_blocks, verified_by_pair, pairs),
+        ("regime", "byRegime", current.regime_blocks, verified_by_regime, regimes),
+    ):
+        for stat in summary.get(bucket, []):
+            key = stat["key"]
+            if key in existing or not _trade_is_weak(stat):
+                continue
+            if stat["scored"] < MIN_TRADE_ADAPTATION_EVIDENCE:
+                continue
+            verified = verified_map.get(key)
+            if _verified_is_strong(verified):
+                conflicts.append(
+                    {
+                        "kind": "EVIDENCE_CONFLICT",
+                        "scope": scope,
+                        "key": key,
+                        "source": "EXECUTED_TRADE",
+                        "summary": (
+                            f"{key}: journal trades are weak over {stat['scored']} closed "
+                            f"trades, but verified outcomes show "
+                            f"{verified.get('wins')}W/{verified.get('losses')}L. "
+                            "Policy left unchanged."
+                        ),
+                        "tradeScored": stat["scored"],
+                        "tradeWinRate": stat["winRate"],
+                        "verifiedDecisive": int(verified.get("decisive") or 0),
+                        "verifiedWinRate": verified.get("winRate"),
+                    }
+                )
+                continue
+            target.append(key)
+    return pairs, regimes, conflicts
+
+
+def derive_trade_insights(
+    trades: list[ExecutedTrade],
+    verified_summary: dict[str, Any],
+    current,
+) -> list[dict[str, Any]]:
+    summary = summarise_trades(trades)
+    insights: list[dict[str, Any]] = []
+    for bucket, scope in (("byPair", "pair"), ("byRegime", "regime")):
+        for stat in summary.get(bucket, []):
+            if stat["scored"] < MIN_TRADE_EVIDENCE or stat["winRate"] is None:
+                continue
+            if not _trade_is_weak(stat):
+                continue
+            insights.append(
+                {
+                    "fingerprint": f"EXECUTED:{scope}:{stat['key']}",
+                    "kind": f"EXECUTED_{scope.upper()}_WEAK",
+                    "scope": scope,
+                    "key": stat["key"],
+                    "source": "EXECUTED_TRADE",
+                    "summary": (
+                        f"{stat['key']} closed {stat['wins']}W/{stat['losses']}L "
+                        f"({stat['winRate']:.0%}) across {stat['scored']} journal trades."
+                    ),
+                    "sampleSize": stat["sample"],
+                    "decisive": stat["scored"],
+                    "winRate": stat["winRate"],
+                    "expectancyR": stat["expectancyR"],
+                    "evidenceStart": None,
+                    "evidenceEnd": None,
+                    "severity": abs(stat["expectancyR"] or 0.0) + (1.0 - stat["winRate"]),
+                }
+            )
+    insights.sort(key=lambda item: item["severity"], reverse=True)
+    return insights[:MAX_TRADE_INSIGHTS]
