@@ -58,7 +58,14 @@ TERMINAL_STATUSES = (
     "EXPIRED",
     "INVALIDATED",
     "AMBIGUOUS",
+    "ENTRY_NOT_REACHED",
+    "EXPIRED_AFTER_ENTRY",
+    "DATA_INSUFFICIENT",
 )
+
+# A verdict that can decide a win or a loss. Expired-after-entry, ambiguous and
+# data-insufficient rows are reported, but never scored as either.
+DECISIVE_CLASSES = ("TARGET_REACHED", "STOP_REACHED")
 
 _LOCK = threading.RLock()
 
@@ -76,6 +83,7 @@ class VerifiedOutcome:
     realized_r: float | None
     resolved_at: str | None
     entry_reached: bool = True
+    evaluation_version: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +98,7 @@ class VerifiedOutcome:
             "realizedR": self.realized_r,
             "resolvedAt": self.resolved_at,
             "entryReached": self.entry_reached,
+            "evaluationVersion": self.evaluation_version,
         }
 
 
@@ -121,9 +130,12 @@ def parse_outcome(payload: dict[str, Any]) -> VerifiedOutcome:
         if not math.isfinite(realized):
             raise ValueError("realizedR must be finite")
     session = payload.get("session")
+    raw_version = payload.get("evaluationVersion")
+    evaluation_version = str(raw_version).strip() if raw_version else None
     raw_entry = payload.get("entryReached")
     if raw_entry is None:
-        entry_reached = status in {"TARGET_REACHED", "STOP_REACHED"}
+        # Only a verdict that cannot exist without a fill is assumed to be filled.
+        entry_reached = status in {"TARGET_REACHED", "STOP_REACHED", "EXPIRED_AFTER_ENTRY"}
     elif isinstance(raw_entry, bool):
         entry_reached = raw_entry
     else:
@@ -140,6 +152,7 @@ def parse_outcome(payload: dict[str, Any]) -> VerifiedOutcome:
         realized_r=realized,
         resolved_at=str(payload.get("resolvedAt")) if payload.get("resolvedAt") else None,
         entry_reached=entry_reached,
+        evaluation_version=evaluation_version,
     )
 
 
@@ -208,37 +221,60 @@ def _mean(values: list[float]) -> float | None:
 
 
 def is_win(row: VerifiedOutcome) -> bool:
-    return row.status == "TARGET_REACHED"
+    return outcome_class(row) == "TARGET_REACHED"
 
 
 def is_loss(row: VerifiedOutcome) -> bool:
-    if row.status == "STOP_REACHED":
-        return True
-    if row.status in {"EXPIRED", "AMBIGUOUS"}:
-        return row.entry_reached
-    return False
+    return outcome_class(row) == "STOP_REACHED"
 
 
 def is_not_filled(row: VerifiedOutcome) -> bool:
-    if row.status == "INVALIDATED":
-        return True
-    if row.status in {"EXPIRED", "AMBIGUOUS"}:
-        return not row.entry_reached
-    return False
+    """True when no position could have existed, so the row is not a win or loss."""
+    return outcome_class(row) in {"ENTRY_NOT_REACHED", "INVALIDATED"}
+
+
+def outcome_class(row: VerifiedOutcome) -> str | None:
+    """Mirror of the backend's canonical outcome classifier.
+
+    A barrier verdict is only decisive when a fill is recorded; otherwise the
+    row is data-insufficient, never a win or a loss. Legacy ``EXPIRED`` rows are
+    read by their entry flag. Decisions that were never trades return ``None``.
+    """
+    if row.action not in {"BUY", "SELL"}:
+        return None
+    status = row.status
+    if status in DECISIVE_CLASSES:
+        return status if row.entry_reached else "DATA_INSUFFICIENT"
+    if status == "ENTRY_NOT_REACHED":
+        return "ENTRY_NOT_REACHED"
+    if status == "INVALIDATED":
+        return "INVALIDATED"
+    if status == "EXPIRED_AFTER_ENTRY":
+        return "EXPIRED_AFTER_ENTRY" if row.entry_reached else "ENTRY_NOT_REACHED"
+    if status == "DATA_INSUFFICIENT":
+        return "DATA_INSUFFICIENT"
+    if status in {"EXPIRED", "AMBIGUOUS"}:
+        if row.entry_reached:
+            return "EXPIRED_AFTER_ENTRY" if status == "EXPIRED" else "AMBIGUOUS"
+        return "ENTRY_NOT_REACHED"
+    return "DATA_INSUFFICIENT"
 
 
 def _stat(scope: str, key: str, rows: list[VerifiedOutcome]) -> ScopeStat:
-    wins = sum(1 for row in rows if is_win(row))
-    loss_stop = sum(1 for row in rows if row.status == "STOP_REACHED")
-    loss_expired = sum(
-        1 for row in rows if row.status == "EXPIRED" and row.entry_reached
-    )
-    loss_ambiguous = sum(
-        1 for row in rows if row.status == "AMBIGUOUS" and row.entry_reached
-    )
-    losses = loss_stop + loss_expired + loss_ambiguous
+    classes = [outcome_class(row) for row in rows]
+    wins = sum(1 for cls in classes if cls == "TARGET_REACHED")
+    loss_stop = sum(1 for cls in classes if cls == "STOP_REACHED")
+    loss_expired = sum(1 for cls in classes if cls == "EXPIRED_AFTER_ENTRY")
+    loss_ambiguous = sum(1 for cls in classes if cls == "AMBIGUOUS")
+    # Only target and stop after a valid entry decide a win or a loss. Entered
+    # expiries and ambiguous barriers are reported separately, never scored.
+    losses = loss_stop
     scored = wins + losses
-    results = [row.realized_r for row in rows if row.realized_r is not None]
+    results = [
+        row.realized_r
+        for row, cls in zip(rows, classes)
+        if cls in DECISIVE_CLASSES and row.realized_r is not None
+    ]
     return ScopeStat(
         scope=scope,
         key=key,
@@ -778,9 +814,12 @@ def ingest(
     """Merge verified outcomes idempotently, then recompute learning state.
 
     A repeated payload for the same prediction changes nothing. A stored
-    terminal outcome may have only its ``entryReached`` corrected, because rows
-    written before that field existed carry a status-derived default. Any other
-    difference in a terminal outcome (a different status or realized R) is
+    terminal outcome may have its ``entryReached`` corrected, because rows
+    written before that field existed carry a status-derived default. A
+    terminal verdict is otherwise only replaced when the payload carries the
+    evaluator version that produced it: the backend records an auditable
+    correction before re-sending, so mirrored rows follow the durable record
+    instead of silently keeping a superseded verdict. Any other difference is
     counted as a conflict and the original record is kept.
     """
     with _LOCK:
@@ -809,13 +848,16 @@ def ingest(
                 unchanged += 1
                 continue
             if existing.status in TERMINAL_STATUSES:
-                # A pre-change row carries a status-derived entry_reached default.
-                # Permit that one field to be corrected; a different terminal
-                # status or realized_r remains a conflict.
                 if (
                     existing.status == outcome.status
                     and existing.realized_r == outcome.realized_r
                 ):
+                    # A pre-change row carries a status-derived entry_reached
+                    # default. Permit that one field to be corrected.
+                    stored[outcome.prediction_id] = outcome
+                    accepted += 1
+                    continue
+                if outcome.evaluation_version:
                     stored[outcome.prediction_id] = outcome
                     accepted += 1
                     continue

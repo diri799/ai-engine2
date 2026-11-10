@@ -177,6 +177,7 @@ class IndependentDecision:
     features: dict[str, float]
     data_timestamp: datetime
     limitations: list[str]
+    policy_version: str
 
     def as_dict(self) -> IndependentDecisionOut:
         return IndependentDecisionOut(
@@ -189,6 +190,7 @@ class IndependentDecision:
             agreement=round(self.agreement, 4),
             engines=list(self.engines),
             regime=self.regime,
+            policyVersion=self.policy_version,
             narrative=MarketNarrativeOut(
                 summary=self.narrative.summary,
                 whatHappened=self.narrative.what_happened,
@@ -500,6 +502,7 @@ def decide_independent(
             features=features.values,
             data_timestamp=data_timestamp,
             limitations=limitations,
+            policy_version=policy.version,
         )
 
     stop, stop_basis = _stop_price(direction, last_close, atr_value, structure)
@@ -528,6 +531,7 @@ def decide_independent(
             features=features.values,
             data_timestamp=data_timestamp,
             limitations=_limitations(),
+            policy_version=policy.version,
         )
 
     sign = 1.0 if direction == "BUY" else -1.0
@@ -605,4 +609,5 @@ def decide_independent(
         features=features.values,
         data_timestamp=data_timestamp,
         limitations=_limitations(),
+        policy_version=policy.version,
     )

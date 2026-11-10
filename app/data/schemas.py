@@ -357,6 +357,8 @@ class IndependentDecisionOut(BaseModel):
     calibrated: Literal[False] = False
     experimental: Literal[True] = True
     modelVersion: str | None = None
+    #: Version of the learned decision policy that produced this prediction.
+    policyVersion: str | None = None
     bias: float
     agreement: float
     engines: list[str]
