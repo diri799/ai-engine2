@@ -38,6 +38,7 @@ from app.independent.policy import (
     policy_store_dir,
     save_policy,
 )
+from app.independent.evidence import reliability_grade, wilson_lower
 from app.independent.store import atomic_write, fingerprint, read_json
 from app.independent.thresholds import (
     DRIFT_EXPECTANCY_DROP,
@@ -421,6 +422,15 @@ def _evidence_window(rows: list[VerifiedOutcome]) -> tuple[str | None, str | Non
     return stamps[0], stamps[-1]
 
 
+def _dimensions(scope: str, key: str) -> dict[str, str | None]:
+    return {
+        "pair": key if scope == "pair" else None,
+        "timeframe": key if scope == "timeframe" else None,
+        "regime": key if scope == "regime" else None,
+        "strategy": "independent",
+    }
+
+
 def _insight(
     *,
     kind: str,
@@ -430,14 +440,48 @@ def _insight(
     stat: ScopeStat,
     rows: list[VerifiedOutcome],
     severity: float,
+    actionable: bool = False,
 ) -> dict[str, Any]:
     start, end = _evidence_window(rows)
+    period_start = stat.period_start or start
+    period_end = stat.period_end or end
+    describable = (
+        f"Between {period_start} and {period_end}."
+        if period_start or period_end
+        else "No evidence period is recorded."
+    )
     return {
         "fingerprint": fingerprint(kind, scope, key),
         "kind": kind,
         "scope": scope,
         "key": key,
         "summary": summary,
+        "description": (
+            f"{summary} Based on {stat.decisive} decisive outcomes out of "
+            f"{stat.sample} recorded predictions. {describable}"
+        ),
+        "evidence": {
+            "sample": stat.sample,
+            "decisive": stat.decisive,
+            "wins": stat.wins,
+            "losses": stat.losses,
+            "entryReached": stat.entry_reached,
+            "entryNotReached": stat.entry_not_reached,
+            "expiredAfterEntry": stat.expired_after_entry,
+            "ambiguous": stat.ambiguous,
+            "winRate": stat.win_rate,
+            "expectancyR": stat.expectancy_r,
+            "profitFactor": stat.profit_factor,
+            "periodStart": period_start,
+            "periodEnd": period_end,
+        },
+        "confidence": wilson_lower(stat.wins, stat.decisive),
+        "reliability": reliability_grade(stat.decisive),
+        "descriptive": not actionable,
+        "actionable": actionable,
+        **_dimensions(scope, key),
+        "adaptationFingerprint": None,
+        "adaptationStatus": None,
         "sampleSize": stat.sample,
         "decisive": stat.decisive,
         "winRate": stat.win_rate,
@@ -496,17 +540,49 @@ def _drift_insight(rows: list[VerifiedOutcome]) -> dict[str, Any] | None:
     if recent_r > prior_r - DRIFT_EXPECTANCY_DROP or recent_r >= 0:
         return None
     start, end = _evidence_window(recent)
+    total = len(recent) + len(prior)
+    wins = sum(1 for row in decisive if is_win(row))
+    losses = sum(1 for row in decisive if is_loss(row))
+    summary = (
+        f"Expectancy over the last {len(recent)} decisive outcomes is {recent_r:+.2f}R, "
+        f"against {prior_r:+.2f}R over the prior {len(prior)}. Performance is deteriorating."
+    )
     return {
         "fingerprint": fingerprint("PERFORMANCE_DRIFT", "overall", "all", round(recent_r, 2)),
         "kind": "PERFORMANCE_DRIFT",
         "scope": "overall",
         "key": "all",
-        "summary": (
-            f"Expectancy over the last {len(recent)} decisive outcomes is {recent_r:+.2f}R, "
-            f"against {prior_r:+.2f}R over the prior {len(prior)}. Performance is deteriorating."
+        "summary": summary,
+        "description": (
+            f"{summary} The comparison is descriptive; it does not by itself change policy."
         ),
-        "sampleSize": len(recent) + len(prior),
-        "decisive": len(recent) + len(prior),
+        "evidence": {
+            "sample": total,
+            "decisive": total,
+            "wins": wins,
+            "losses": losses,
+            "entryReached": total,
+            "entryNotReached": 0,
+            "expiredAfterEntry": 0,
+            "ambiguous": 0,
+            "winRate": None,
+            "expectancyR": recent_r,
+            "profitFactor": None,
+            "periodStart": start,
+            "periodEnd": end,
+            "recentDecisive": len(recent),
+            "priorDecisive": len(prior),
+            "priorExpectancyR": round(prior_r, 4),
+        },
+        "confidence": None,
+        "reliability": reliability_grade(total),
+        "descriptive": True,
+        "actionable": False,
+        **_dimensions("overall", "all"),
+        "adaptationFingerprint": None,
+        "adaptationStatus": None,
+        "sampleSize": total,
+        "decisive": total,
         "winRate": None,
         "expectancyR": recent_r,
         "evidenceStart": start,
@@ -518,26 +594,21 @@ def _drift_insight(rows: list[VerifiedOutcome]) -> dict[str, Any] | None:
 def derive_insights(records: Iterable[VerifiedOutcome]) -> list[dict[str, Any]]:
     rows = [row for row in records if row.status in TERMINAL_STATUSES]
     summary = summarise(rows)
-    overall = summary["overall"]
-    if overall["decisive"] < MIN_EVIDENCE:
+    overall = ScopeStat.from_dict(summary["overall"])
+    if overall.decisive < MIN_EVIDENCE:
         return [
-            {
-                "fingerprint": fingerprint("INSUFFICIENT_EVIDENCE", "overall", "all"),
-                "kind": "INSUFFICIENT_EVIDENCE",
-                "scope": "overall",
-                "key": "all",
-                "summary": (
-                    f"Only {overall['decisive']} decisive outcomes are recorded. "
+            _insight(
+                kind="INSUFFICIENT_EVIDENCE",
+                scope="overall",
+                key="all",
+                summary=(
+                    f"Only {overall.decisive} decisive outcomes are recorded. "
                     f"{MIN_EVIDENCE} are required before strengths or weaknesses are reported."
                 ),
-                "sampleSize": overall["sample"],
-                "decisive": overall["decisive"],
-                "winRate": overall["winRate"],
-                "expectancyR": overall["expectancyR"],
-                "evidenceStart": None,
-                "evidenceEnd": None,
-                "severity": 0.0,
-            }
+                stat=overall,
+                rows=rows,
+                severity=0.0,
+            )
         ]
 
     insights: list[dict[str, Any]] = []
@@ -567,6 +638,10 @@ def derive_insights(records: Iterable[VerifiedOutcome]) -> list[dict[str, Any]]:
                         rows=scope_rows,
                         severity=abs(stat.expectancy_r or 0.0)
                         + (1.0 - (stat.win_rate or 0.0)),
+                        actionable=(
+                            scope in {"pair", "regime"}
+                            and stat.decisive >= MIN_ADAPTATION_EVIDENCE
+                        ),
                     )
                 )
             elif _is_strong(stat):
@@ -623,23 +698,18 @@ def derive_insights(records: Iterable[VerifiedOutcome]) -> list[dict[str, Any]]:
 
     if not insights:
         insights.append(
-            {
-                "fingerprint": fingerprint("NO_EDGE_FOUND", "overall", "all"),
-                "kind": "NO_EDGE_FOUND",
-                "scope": "overall",
-                "key": "all",
-                "summary": (
-                    f"{overall['decisive']} decisive outcomes are recorded. No scope "
+            _insight(
+                kind="NO_EDGE_FOUND",
+                scope="overall",
+                key="all",
+                summary=(
+                    f"{overall.decisive} decisive outcomes are recorded. No scope "
                     "passes the evidence bars for a strength or a weakness yet."
                 ),
-                "sampleSize": overall["sample"],
-                "decisive": overall["decisive"],
-                "winRate": overall["winRate"],
-                "expectancyR": overall["expectancyR"],
-                "evidenceStart": None,
-                "evidenceEnd": None,
-                "severity": 0.0,
-            }
+                stat=overall,
+                rows=rows,
+                severity=0.0,
+            )
         )
 
     insights.sort(key=lambda item: item["severity"], reverse=True)
@@ -883,6 +953,43 @@ def _utc_now(now: datetime | None = None) -> str:
     return (now or datetime.now(timezone.utc)).isoformat()
 
 
+ADAPTATION_FOR_INSIGHT = {
+    "PAIR_WEAK": "BLOCK_PAIR",
+    "REGIME_WEAK": "BLOCK_REGIME",
+}
+
+
+def _link_adaptations(
+    insights: list[dict[str, Any]],
+    history: list[dict[str, Any]],
+    applied: set[str],
+) -> None:
+    """Attach the adaptation a weak-scope insight produced, if any exists.
+
+    Only weak pair and regime insights have a policy lever today. Every other
+    insight stays descriptive with no adaptation link instead of pretending a
+    change was made.
+    """
+    for insight in insights:
+        kind = ADAPTATION_FOR_INSIGHT.get(insight.get("kind"))
+        if kind is None:
+            continue
+        for item in reversed(history):
+            if not isinstance(item, dict):
+                continue
+            if (
+                item.get("kind") == kind
+                and item.get("scope") == insight.get("scope")
+                and item.get("key") == insight.get("key")
+            ):
+                fingerprint_value = item.get("fingerprint")
+                insight["adaptationFingerprint"] = fingerprint_value
+                insight["adaptationStatus"] = (
+                    "APPLIED" if fingerprint_value in applied else "ALREADY_APPLIED"
+                )
+                break
+
+
 def ingest(
     incoming: Iterable[dict[str, Any]],
     *,
@@ -985,6 +1092,12 @@ def ingest(
             )
             save_policy(policy, directory)
             atomic_write(adaptations_path(directory), history)
+
+        _link_adaptations(
+            insights,
+            history,
+            {item["fingerprint"] for item in applied},
+        )
 
         report = {
             "generatedAt": timestamp,

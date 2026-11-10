@@ -192,6 +192,75 @@ def test_deteriorating_expectancy_is_flagged_as_drift():
     assert drift[0]["expectancyR"] == -1.0
 
 
+def test_every_insight_carries_structured_evidence_and_dimensions():
+    records = [learning.parse_outcome(_weak_pair(index)) for index in range(20)]
+    weak = next(
+        insight
+        for insight in learning.derive_insights(records)
+        if insight["kind"] == "PAIR_WEAK"
+    )
+
+    assert weak["description"].startswith(weak["summary"])
+    assert weak["evidence"]["decisive"] == 20
+    assert weak["evidence"]["wins"] == 5
+    assert weak["evidence"]["losses"] == 15
+    assert weak["evidence"]["periodStart"] is not None
+    assert weak["evidence"]["periodEnd"] is not None
+    assert weak["reliability"] == "LOW"
+    assert weak["confidence"] is not None
+    assert 0.0 <= weak["confidence"] <= 1.0
+    assert weak["pair"] == "EUR/USD"
+    assert weak["timeframe"] is None
+    assert weak["regime"] is None
+    assert weak["strategy"] == "independent"
+
+
+def test_a_weak_pair_is_actionable_only_at_the_adaptation_threshold():
+    twenty = [learning.parse_outcome(_weak_pair(index)) for index in range(20)]
+    thirty = [learning.parse_outcome(_weak_pair(index)) for index in range(30)]
+    early = next(
+        insight for insight in learning.derive_insights(twenty) if insight["kind"] == "PAIR_WEAK"
+    )
+    ready = next(
+        insight for insight in learning.derive_insights(thirty) if insight["kind"] == "PAIR_WEAK"
+    )
+
+    assert early["actionable"] is False
+    assert early["descriptive"] is True
+    assert ready["actionable"] is True
+    assert ready["descriptive"] is False
+
+
+def test_a_strong_scope_insight_stays_descriptive():
+    records = [learning.parse_outcome(_outcome(index)) for index in range(40)]
+    strong = next(
+        insight
+        for insight in learning.derive_insights(records)
+        if insight["kind"] == "PAIR_STRONG"
+    )
+
+    assert strong["descriptive"] is True
+    assert strong["actionable"] is False
+    assert strong["adaptationFingerprint"] is None
+
+
+def test_an_insight_links_to_the_adaptation_it_produced(store: Path):
+    payload = [_weak_pair(index) for index in range(30)]
+
+    first = learning.ingest(payload, directory=store)
+    weak = next(item for item in first["report"]["insights"] if item["kind"] == "PAIR_WEAK")
+    assert weak["actionable"] is True
+    assert weak["adaptationFingerprint"]
+    assert weak["adaptationStatus"] == "APPLIED"
+
+    again = learning.ingest(payload, directory=store)
+    weak_again = next(
+        item for item in again["report"]["insights"] if item["kind"] == "PAIR_WEAK"
+    )
+    assert weak_again["adaptationFingerprint"] == weak["adaptationFingerprint"]
+    assert weak_again["adaptationStatus"] == "ALREADY_APPLIED"
+
+
 # ---------------------------------------------------------------------------
 # Persistence and idempotency
 # ---------------------------------------------------------------------------

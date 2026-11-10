@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from app.independent.evidence import reliability_grade, wilson_lower
 from app.independent.policy import policy_store_dir
 from app.independent.store import atomic_write, read_json
 from app.independent.thresholds import (
@@ -315,6 +316,10 @@ def derive_trade_insights(
                 continue
             if not _trade_is_weak(stat):
                 continue
+            summary_text = (
+                f"{stat['key']} closed {stat['wins']}W/{stat['losses']}L "
+                f"({stat['winRate']:.0%}) across {stat['scored']} journal trades."
+            )
             insights.append(
                 {
                     "fingerprint": f"EXECUTED:{scope}:{stat['key']}",
@@ -322,10 +327,39 @@ def derive_trade_insights(
                     "scope": scope,
                     "key": stat["key"],
                     "source": "EXECUTED_TRADE",
-                    "summary": (
-                        f"{stat['key']} closed {stat['wins']}W/{stat['losses']}L "
-                        f"({stat['winRate']:.0%}) across {stat['scored']} journal trades."
+                    "summary": summary_text,
+                    "description": (
+                        f"{summary_text} Based on {stat['scored']} decisive journal "
+                        f"trades out of {stat['sample']} recorded trades. Journal "
+                        "trades are a separate evidence family; they may only "
+                        "reinforce a withhold and never change a prediction."
                     ),
+                    "evidence": {
+                        "sample": stat["sample"],
+                        "decisive": stat["scored"],
+                        "wins": stat["wins"],
+                        "losses": stat["losses"],
+                        "breakeven": stat["breakeven"],
+                        "entryReached": stat["sample"],
+                        "entryNotReached": 0,
+                        "expiredAfterEntry": 0,
+                        "ambiguous": 0,
+                        "winRate": stat["winRate"],
+                        "expectancyR": stat["expectancyR"],
+                        "profitFactor": None,
+                        "periodStart": None,
+                        "periodEnd": None,
+                    },
+                    "confidence": wilson_lower(stat["wins"], stat["scored"]),
+                    "reliability": reliability_grade(stat["scored"]),
+                    "descriptive": True,
+                    "actionable": False,
+                    "pair": stat["key"] if scope == "pair" else None,
+                    "timeframe": None,
+                    "regime": stat["key"] if scope == "regime" else None,
+                    "strategy": "journal",
+                    "adaptationFingerprint": None,
+                    "adaptationStatus": None,
                     "sampleSize": stat["sample"],
                     "decisive": stat["scored"],
                     "winRate": stat["winRate"],

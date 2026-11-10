@@ -129,6 +129,22 @@ def test_trade_insights_carry_their_source():
     assert insights[0]["fingerprint"].startswith("EXECUTED:")
 
 
+def test_trade_insight_carries_structured_evidence():
+    trades = [_trade(i) for i in range(MIN_TRADE_EVIDENCE_FOR_INSIGHT)]
+    insights = executed.derive_trade_insights(trades, _verified_summary(0, 0), DEFAULT_POLICY)
+    insight = insights[0]
+    assert "separate evidence family" in insight["description"]
+    assert insight["evidence"]["decisive"] == insight["decisive"]
+    assert insight["confidence"] is not None and 0.0 <= insight["confidence"] <= 1.0
+    assert insight["reliability"] == "LOW"
+    assert insight["descriptive"] is True
+    assert insight["actionable"] is False
+    assert insight["pair"] == "EUR/USD"
+    assert insight["strategy"] == "journal"
+    assert insight["adaptationFingerprint"] is None
+    assert insight["adaptationStatus"] is None
+
+
 def test_trade_evidence_never_raises_floors():
     records = []  # no verified outcomes
     trades = [_trade(i) for i in range(200)]
