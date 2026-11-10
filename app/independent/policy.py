@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
+from app.independent.store import atomic_write, read_json
 
 #: Hard floor for any learned bias threshold.
 MIN_BIAS_FLOOR = 0.25
@@ -27,6 +28,8 @@ MIN_CONFIDENCE_FLOOR = 0.20
 #: Learned floors are capped so the model cannot be starved into silence.
 MAX_BIAS_FLOOR = 0.60
 MAX_CONFIDENCE_FLOOR = 0.50
+#: How many prior configurations are retained for audit and rollback.
+MAX_POLICY_HISTORY = 50
 
 
 @dataclass(frozen=True)
@@ -134,3 +137,43 @@ def save_policy(policy: IndependentPolicy, directory: Path | None = None) -> Pat
     )
     os.replace(temporary, path)
     return path
+
+
+def policy_history_path(directory: Path | None = None) -> Path:
+    return policy_store_dir(directory) / "policy_history.json"
+
+
+def load_policy_history(
+    limit: int = MAX_POLICY_HISTORY, directory: Path | None = None
+) -> list[dict[str, Any]]:
+    """Every configuration the engine has activated, newest first."""
+    raw = read_json(policy_history_path(directory), [])
+    if not isinstance(raw, list):
+        return []
+    entries = [item for item in raw if isinstance(item, dict)]
+    return list(reversed(entries))[: max(0, limit)]
+
+
+def append_policy_history(
+    policy: IndependentPolicy,
+    *,
+    changed_at: str,
+    adaptation_fingerprint: str | None,
+    previous_version: str,
+    reason: str,
+    directory: Path | None = None,
+) -> None:
+    """Retain the activated configuration so a prior one can be restored."""
+    raw = read_json(policy_history_path(directory), [])
+    history = raw if isinstance(raw, list) else []
+    history.append(
+        {
+            "version": policy.version,
+            "previousVersion": previous_version,
+            "policy": policy.as_dict(),
+            "changedAt": changed_at,
+            "adaptationFingerprint": adaptation_fingerprint,
+            "reason": reason,
+        }
+    )
+    atomic_write(policy_history_path(directory), history[-MAX_POLICY_HISTORY:])

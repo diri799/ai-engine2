@@ -36,6 +36,14 @@ class LearnRequest(BaseModel):
     executedTrades: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
 
 
+class ApproveRequest(BaseModel):
+    approvedByUserId: str | None = Field(default=None, max_length=64)
+
+
+class RollbackRequest(BaseModel):
+    actorUserId: str | None = Field(default=None, max_length=64)
+
+
 @router.post(
     "/independent/learn",
     dependencies=[Depends(require_service_token)],
@@ -69,6 +77,7 @@ def learning_state() -> dict[str, Any]:
             "adaptations": [],
             "history": [],
             "policy": DEFAULT_POLICY.as_dict(),
+            "policyHistory": [],
             "note": "No verified independent outcomes have been ingested yet.",
             "executed": {
                 "overall": {
@@ -101,4 +110,42 @@ def learning_state() -> dict[str, Any]:
             },
             "executedCount": 0,
         }
-    return {**report, "history": learning.load_history(limit=20)}
+    return {
+        **report,
+        "history": learning.load_history(limit=20),
+        "policyHistory": learning.load_policy_history(limit=20),
+    }
+
+
+@router.post(
+    "/independent/adaptations/{fingerprint}/approve",
+    dependencies=[Depends(require_service_token)],
+    tags=["independent"],
+)
+def approve_adaptation(fingerprint: str, request: ApproveRequest) -> dict[str, Any]:
+    try:
+        return learning.activate(
+            fingerprint, approved_by=request.approvedByUserId
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception:  # noqa: BLE001 - never leak internals
+        logger.exception("independent adaptation approval failed")
+        raise HTTPException(status_code=500, detail="Adaptation approval failed") from None
+
+
+@router.post(
+    "/independent/adaptations/{fingerprint}/rollback",
+    dependencies=[Depends(require_service_token)],
+    tags=["independent"],
+)
+def rollback_adaptation(fingerprint: str, request: RollbackRequest) -> dict[str, Any]:
+    try:
+        return learning.rollback(
+            fingerprint, rolled_back_by=request.actorUserId
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except Exception:  # noqa: BLE001 - never leak internals
+        logger.exception("independent adaptation rollback failed")
+        raise HTTPException(status_code=500, detail="Adaptation rollback failed") from None

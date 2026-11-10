@@ -251,14 +251,22 @@ def test_an_insight_links_to_the_adaptation_it_produced(store: Path):
     weak = next(item for item in first["report"]["insights"] if item["kind"] == "PAIR_WEAK")
     assert weak["actionable"] is True
     assert weak["adaptationFingerprint"]
-    assert weak["adaptationStatus"] == "APPLIED"
+    assert weak["adaptationStatus"] == "PROPOSED"
+
+    activated = learning.activate(
+        str(weak["adaptationFingerprint"]), approved_by="operator-1", directory=store
+    )
+    active = next(
+        item for item in activated["report"]["insights"] if item["kind"] == "PAIR_WEAK"
+    )
+    assert active["adaptationStatus"] == "ACTIVE"
 
     again = learning.ingest(payload, directory=store)
     weak_again = next(
         item for item in again["report"]["insights"] if item["kind"] == "PAIR_WEAK"
     )
     assert weak_again["adaptationFingerprint"] == weak["adaptationFingerprint"]
-    assert weak_again["adaptationStatus"] == "ALREADY_APPLIED"
+    assert weak_again["adaptationStatus"] == "ACTIVE"
 
 
 # ---------------------------------------------------------------------------
@@ -266,23 +274,117 @@ def test_an_insight_links_to_the_adaptation_it_produced(store: Path):
 # ---------------------------------------------------------------------------
 
 
-def test_ingestion_is_idempotent_and_applies_an_adaptation_once(store: Path):
+def test_ingestion_is_idempotent_and_proposes_without_applying(store: Path):
     payload = [_weak_pair(index) for index in range(30)]
 
     first = learning.ingest(payload, directory=store)
     assert first["ingested"] == 30
-    assert first["applied"] == 2
+    assert first["applied"] == 0
+    assert first["proposed"] == 2
+    # A proposal is inert: the live policy has not moved yet.
+    assert load_policy(store) == DEFAULT_POLICY
 
     second = learning.ingest(payload, directory=store)
     assert second["ingested"] == 0
     assert second["unchanged"] == 30
     assert second["applied"] == 0
-    assert len(learning.load_history(100, store)) == 2
+    assert second["proposed"] == 0
+
+    history = learning.load_history(100, store)
+    assert len(history) == 2
+    assert {item["status"] for item in history} == {"PROPOSED"}
+
+    pair_block = next(item for item in history if item["kind"] == "BLOCK_PAIR")
+    learning.activate(
+        str(pair_block["fingerprint"]), approved_by="operator-1", directory=store
+    )
 
     policy = load_policy(store)
+    # Only the approved proposal applies; the unapproved regime block stays inert.
     assert policy.pair_blocks == ("EUR/USD",)
-    assert policy.regime_blocks == ("trending_bull",)
+    assert policy.regime_blocks == ()
     assert learning.load_report(store)["outcomeCount"] == 30
+    assert len(learning.load_policy_history(10, store)) == 1
+
+
+def test_activation_refuses_a_proposal_that_no_longer_meets_the_evidence_gate(store: Path):
+    learning.ingest([_weak_pair(index) for index in range(30)], directory=store)
+    path = learning.adaptations_path(store)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    target = next(item for item in raw if item["kind"] == "BLOCK_PAIR")
+    target["decisive"] = 5
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="evidence gate"):
+        learning.activate(str(target["fingerprint"]), directory=store)
+    assert load_policy(store) == DEFAULT_POLICY
+
+
+def test_activation_records_the_new_version_and_retains_the_previous_config(store: Path):
+    learning.ingest([_weak_pair(index) for index in range(40)], directory=store)
+    history = learning.load_history(100, store)
+    floors = next(item for item in history if item["kind"] == "RAISE_FLOORS")
+
+    activated = learning.activate(
+        str(floors["fingerprint"]), approved_by="operator-7", directory=store
+    )
+    applied = next(
+        item for item in activated["history"] if item["fingerprint"] == floors["fingerprint"]
+    )
+    assert applied["status"] == "ACTIVE"
+    assert applied["approvedByUserId"] == "operator-7"
+    assert applied["activatedAt"]
+    assert applied["policyVersion"].startswith("policy-")
+    assert applied["previousPolicyVersion"] == DEFAULT_POLICY.version
+    assert applied["previousPolicy"]["minBias"] == DEFAULT_POLICY.min_bias
+    assert applied["previousPolicy"]["minConfidence"] == DEFAULT_POLICY.min_confidence
+
+    policy = load_policy(store)
+    assert policy.version == applied["policyVersion"]
+    assert policy.min_bias > DEFAULT_POLICY.min_bias
+    assert policy.min_confidence > DEFAULT_POLICY.min_confidence
+
+    snapshots = learning.load_policy_history(10, store)
+    assert len(snapshots) == 1
+    assert snapshots[0]["version"] == policy.version
+    assert snapshots[0]["previousVersion"] == DEFAULT_POLICY.version
+    assert snapshots[0]["adaptationFingerprint"] == floors["fingerprint"]
+
+
+def test_rollback_restores_the_retained_configuration_and_never_reproposes(store: Path):
+    payload = [_weak_pair(index) for index in range(30)]
+    learning.ingest(payload, directory=store)
+    pair = next(
+        item for item in learning.load_history(100, store) if item["kind"] == "BLOCK_PAIR"
+    )
+    active = learning.activate(str(pair["fingerprint"]), directory=store)
+    assert active["report"]["policy"]["pairBlocks"] == ["EUR/USD"]
+
+    rolled = learning.rollback(
+        str(pair["fingerprint"]), rolled_back_by="operator-2", directory=store
+    )
+    assert rolled["report"]["policy"]["pairBlocks"] == []
+    restored = load_policy(store)
+    assert restored.pair_blocks == ()
+    assert restored.regime_blocks == ()
+    record = next(
+        item for item in rolled["history"] if item["fingerprint"] == pair["fingerprint"]
+    )
+    assert record["status"] == "ROLLED_BACK"
+    assert record["rolledBackByUserId"] == "operator-2"
+    assert record["rolledBackToVersion"] == restored.version
+
+    repeated = learning.ingest(payload, directory=store)
+    # The rollback is remembered: the same evidence does not propose the block again.
+    assert repeated["proposed"] == 0
+    assert len(learning.load_history(100, store)) == 2
+    assert learning.load_policy(store).pair_blocks == ()
+
+    snapshots = learning.load_policy_history(10, store)
+    assert [snapshot["version"] for snapshot in snapshots][:2] == [
+        restored.version,
+        active["report"]["policy"]["version"],
+    ]
 
 
 def test_a_terminal_outcome_is_never_overwritten_by_a_different_terminal(store: Path):
@@ -315,6 +417,10 @@ def test_an_invalid_payload_is_rejected_without_writing_a_result(store: Path):
 
 def test_learning_survives_a_new_process_by_reading_the_store(store: Path):
     learning.ingest([_weak_pair(index) for index in range(30)], directory=store)
+    pair = next(
+        item for item in learning.load_history(100, store) if item["kind"] == "BLOCK_PAIR"
+    )
+    learning.activate(str(pair["fingerprint"]), directory=store)
 
     reloaded = learning.load_outcomes(store)
     report = learning.load_report(store)
@@ -378,7 +484,7 @@ def test_the_learning_endpoint_requires_the_service_token(store: Path):
         assert response.status_code == 401
 
 
-def test_the_learning_endpoint_returns_the_applied_policy(store: Path):
+def test_the_learning_endpoint_returns_a_proposal_without_changing_the_policy(store: Path):
     from app.main import app
 
     with TestClient(app) as client:
@@ -390,7 +496,9 @@ def test_the_learning_endpoint_returns_the_applied_policy(store: Path):
         assert response.status_code == 200
         body = response.json()
         assert body["ingested"] == 30
-        assert body["report"]["policy"]["pairBlocks"] == ["EUR/USD"]
+        assert body["applied"] == 0
+        assert body["proposed"] == 2
+        assert body["report"]["policy"]["pairBlocks"] == []
         assert body["report"]["insights"]
 
         state = client.get(
@@ -399,3 +507,40 @@ def test_the_learning_endpoint_returns_the_applied_policy(store: Path):
         )
         assert state.status_code == 200
         assert state.json()["outcomeCount"] == 30
+
+
+def test_an_adaptation_can_be_approved_and_rolled_back_over_http(store: Path):
+    from app.main import app
+
+    headers = {"x-service-token": "test-service-token"}
+    with TestClient(app) as client:
+        ingested = client.post(
+            "/independent/learn",
+            json={"outcomes": [_weak_pair(index) for index in range(30)]},
+            headers=headers,
+        )
+        fingerprint = next(
+            item["adaptationFingerprint"]
+            for item in ingested.json()["report"]["insights"]
+            if item["kind"] == "PAIR_WEAK"
+        )
+        approved = client.post(
+            f"/independent/adaptations/{fingerprint}/approve",
+            json={"approvedByUserId": "operator-1"},
+            headers=headers,
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["report"]["policy"]["pairBlocks"] == ["EUR/USD"]
+
+        rolled = client.post(
+            f"/independent/adaptations/{fingerprint}/rollback",
+            json={"actorUserId": "operator-1"},
+            headers=headers,
+        )
+        assert rolled.status_code == 200
+        assert rolled.json()["report"]["policy"]["pairBlocks"] == []
+
+        missing = client.post(
+            "/independent/adaptations/deadbeef/approve", json={}, headers=headers
+        )
+        assert missing.status_code == 400

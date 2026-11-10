@@ -34,7 +34,9 @@ from app.independent.policy import (
     MIN_BIAS_FLOOR,
     MIN_CONFIDENCE_FLOOR,
     IndependentPolicy,
+    append_policy_history,
     load_policy,
+    load_policy_history,
     policy_store_dir,
     save_policy,
 )
@@ -790,6 +792,10 @@ def next_policy(
                 "decisive": trade_scores.get(("pair", key), 0),
                 "winRate": None,
                 "expectancyR": None,
+                "evidenceStart": None,
+                "evidenceEnd": None,
+                "confidence": None,
+                "actionable": True,
                 "reason": (
                     f"{key} produced weak results across journal trades; "
                     "verified evidence was insufficient to contradict them."
@@ -813,6 +819,10 @@ def next_policy(
                 "decisive": trade_scores.get(("regime", key), 0),
                 "winRate": None,
                 "expectancyR": None,
+                "evidenceStart": None,
+                "evidenceEnd": None,
+                "confidence": None,
+                "actionable": True,
                 "reason": (
                     f"{key} produced weak results across journal trades; "
                     "verified evidence was insufficient to contradict them."
@@ -856,6 +866,10 @@ def next_policy(
                 "decisive": overall.decisive,
                 "expectancyR": overall.expectancy_r,
                 "winRate": overall.win_rate,
+                "evidenceStart": overall.period_start,
+                "evidenceEnd": overall.period_end,
+                "confidence": wilson_lower(overall.wins, overall.decisive),
+                "actionable": True,
                 "reason": (
                     f"{overall.decisive} decisive outcomes show expectancy "
                     f"{overall.expectancy_r:+.2f}R, so new entries require stronger evidence."
@@ -900,6 +914,10 @@ def _adaptation(
         "decisive": stat.decisive,
         "winRate": stat.win_rate,
         "expectancyR": stat.expectancy_r,
+        "evidenceStart": stat.period_start,
+        "evidenceEnd": stat.period_end,
+        "confidence": wilson_lower(stat.wins, stat.decisive),
+        "actionable": True,
         "reason": (
             f"{key} produced {stat.wins}W/{stat.losses}L ({win_rate}) with expectancy "
             f"{expectancy} over {stat.decisive} decisive outcomes."
@@ -958,11 +976,241 @@ ADAPTATION_FOR_INSIGHT = {
     "REGIME_WEAK": "BLOCK_REGIME",
 }
 
+#: Statuses written before the lifecycle existed all describe an active change.
+_LEGACY_ACTIVE = {"APPLIED", "ALREADY_APPLIED"}
+
+
+def _normalised_status(value: object) -> str:
+    if not isinstance(value, str):
+        return "PROPOSED"
+    if value in _LEGACY_ACTIVE:
+        return "ACTIVE"
+    if value == "SUPERSEDED":
+        return "ROLLED_BACK"
+    return value
+
+
+def _load_history_list(directory: Path | None = None) -> list[dict[str, Any]]:
+    raw = read_json(adaptations_path(directory), [])
+    return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+
+def _proposal_record(
+    adaptation: dict[str, Any],
+    *,
+    timestamp: str,
+    current: IndependentPolicy,
+) -> dict[str, Any]:
+    """A proposal is inert until an operator approves it.
+
+    The current configuration is retained alongside it so the change can be
+    reversed without guessing, and the evidence gate is recorded as the basis
+    on which approval is allowed.
+    """
+    return {
+        **adaptation,
+        "source": adaptation.get("source", "PREDICTION"),
+        "status": "PROPOSED",
+        "proposedAt": timestamp,
+        "approvalBasis": "EVIDENCE_GATE",
+        "approvedAt": None,
+        "approvedByUserId": None,
+        "activatedAt": None,
+        "rolledBackAt": None,
+        "rolledBackByUserId": None,
+        "rolledBackToVersion": None,
+        "policyVersion": None,
+        "previousPolicyVersion": current.version,
+        "previousPolicy": current.as_dict(),
+    }
+
+
+def _apply_record(record: dict[str, Any], current: IndependentPolicy) -> IndependentPolicy:
+    """Compute the policy an approved proposal produces. It never loosens."""
+    kind = record.get("kind")
+    key = str(record.get("key") or "")
+    pairs = list(current.pair_blocks)
+    regimes = list(current.regime_blocks)
+    bias = current.min_bias
+    confidence = current.min_confidence
+    if kind == "BLOCK_PAIR":
+        if key and key not in pairs:
+            pairs.append(key)
+    elif kind == "BLOCK_REGIME":
+        if key and key not in regimes:
+            regimes.append(key)
+    elif kind == "RAISE_FLOORS":
+        parts = str(record.get("toValue") or "").split("/")
+        if len(parts) != 2:
+            raise ValueError("raise-floors proposal carries no target floors")
+        try:
+            bias = max(bias, float(parts[0]))
+            confidence = max(confidence, float(parts[1]))
+        except ValueError as error:
+            raise ValueError("raise-floors proposal carries invalid floors") from error
+    else:
+        raise ValueError("unknown adaptation kind")
+    return IndependentPolicy(
+        version=current.version,
+        pair_blocks=tuple(pairs),
+        regime_blocks=tuple(regimes),
+        min_bias=bias,
+        min_confidence=confidence,
+        derived_from=current.derived_from,
+    )
+
+
+def _adaptation_threshold(record: dict[str, Any]) -> int:
+    return (
+        MIN_TRADE_ADAPTATION_EVIDENCE
+        if record.get("source") == "EXECUTED_TRADE"
+        else MIN_ADAPTATION_EVIDENCE
+    )
+
+
+def _require_record(history: list[dict[str, Any]], fingerprint_value: str) -> dict[str, Any]:
+    for item in history:
+        if item.get("fingerprint") == fingerprint_value:
+            return item
+    raise ValueError("unknown adaptation fingerprint")
+
+
+def _activate_locked(
+    history: list[dict[str, Any]],
+    record: dict[str, Any],
+    *,
+    approved_by: str | None,
+    timestamp: str,
+    directory: Path | None,
+) -> IndependentPolicy:
+    status = _normalised_status(record.get("status"))
+    if status != "PROPOSED":
+        raise ValueError(f"adaptation is {status}, not PROPOSED")
+    if int(record.get("decisive") or 0) < _adaptation_threshold(record):
+        raise ValueError("adaptation does not meet the evidence gate")
+    if record.get("actionable") is False:
+        raise ValueError("a descriptive finding cannot change policy")
+    current = load_policy(directory)
+    target = _apply_record(record, current)
+    version = f"policy-{timestamp[:10]}-{len(history) + 1}"
+    target = IndependentPolicy(
+        version=version,
+        pair_blocks=target.pair_blocks,
+        regime_blocks=target.regime_blocks,
+        min_bias=target.min_bias,
+        min_confidence=target.min_confidence,
+        derived_from=target.derived_from,
+    )
+    record.update(
+        status="ACTIVE",
+        approvalBasis="OPERATOR",
+        approvedAt=timestamp,
+        approvedByUserId=approved_by,
+        activatedAt=timestamp,
+        policyVersion=version,
+        previousPolicyVersion=current.version,
+        previousPolicy=current.as_dict(),
+    )
+    save_policy(target, directory)
+    append_policy_history(
+        target,
+        changed_at=timestamp,
+        adaptation_fingerprint=str(record.get("fingerprint") or ""),
+        previous_version=current.version,
+        reason=str(record.get("reason") or "approved adaptation"),
+        directory=directory,
+    )
+    return target
+
+
+def activate(
+    fingerprint_value: str,
+    *,
+    approved_by: str | None = None,
+    now: datetime | None = None,
+    directory: Path | None = None,
+) -> dict[str, Any]:
+    """Approve and activate one proposal, then rebuild the learning report."""
+    with _LOCK:
+        history = _load_history_list(directory)
+        record = _require_record(history, fingerprint_value)
+        timestamp = _utc_now(now)
+        _activate_locked(
+            history,
+            record,
+            approved_by=approved_by,
+            timestamp=timestamp,
+            directory=directory,
+        )
+        atomic_write(adaptations_path(directory), history)
+        result = ingest((), directory=directory)
+        result["history"] = load_history(100, directory)
+        return result
+
+
+def rollback(
+    fingerprint_value: str,
+    *,
+    rolled_back_by: str | None = None,
+    now: datetime | None = None,
+    directory: Path | None = None,
+) -> dict[str, Any]:
+    """Restore the configuration a harmful active adaptation replaced."""
+    with _LOCK:
+        history = _load_history_list(directory)
+        record = _require_record(history, fingerprint_value)
+        status = _normalised_status(record.get("status"))
+        if status != "ACTIVE":
+            raise ValueError(f"adaptation is {status}, not ACTIVE")
+        previous = record.get("previousPolicy")
+        if not isinstance(previous, dict):
+            raise ValueError("no retained configuration to restore")
+        current = load_policy(directory)
+        timestamp = _utc_now(now)
+        version = f"policy-{timestamp[:10]}-{len(history) + 1}"
+        restored = IndependentPolicy(
+            version=version,
+            pair_blocks=tuple(previous.get("pairBlocks") or ()),
+            regime_blocks=tuple(previous.get("regimeBlocks") or ()),
+            min_bias=float(previous.get("minBias", MIN_BIAS_FLOOR)),
+            min_confidence=float(previous.get("minConfidence", MIN_CONFIDENCE_FLOOR)),
+            derived_from=int(previous.get("derivedFrom", 0)),
+        )
+        # Re-apply the coded clamps so a corrupted snapshot cannot loosen policy.
+        restored = IndependentPolicy(
+            version=version,
+            pair_blocks=restored.pair_blocks,
+            regime_blocks=restored.regime_blocks,
+            min_bias=max(MIN_BIAS_FLOOR, min(MAX_BIAS_FLOOR, restored.min_bias)),
+            min_confidence=max(
+                MIN_CONFIDENCE_FLOOR, min(MAX_CONFIDENCE_FLOOR, restored.min_confidence)
+            ),
+            derived_from=restored.derived_from,
+        )
+        record.update(
+            status="ROLLED_BACK",
+            rolledBackAt=timestamp,
+            rolledBackByUserId=rolled_back_by,
+            rolledBackToVersion=version,
+        )
+        save_policy(restored, directory)
+        append_policy_history(
+            restored,
+            changed_at=timestamp,
+            adaptation_fingerprint=fingerprint_value,
+            previous_version=current.version,
+            reason="rollback of a harmful adaptation",
+            directory=directory,
+        )
+        atomic_write(adaptations_path(directory), history)
+        result = ingest((), directory=directory)
+        result["history"] = load_history(100, directory)
+        return result
+
 
 def _link_adaptations(
     insights: list[dict[str, Any]],
     history: list[dict[str, Any]],
-    applied: set[str],
 ) -> None:
     """Attach the adaptation a weak-scope insight produced, if any exists.
 
@@ -975,18 +1223,13 @@ def _link_adaptations(
         if kind is None:
             continue
         for item in reversed(history):
-            if not isinstance(item, dict):
-                continue
             if (
                 item.get("kind") == kind
                 and item.get("scope") == insight.get("scope")
                 and item.get("key") == insight.get("key")
             ):
-                fingerprint_value = item.get("fingerprint")
-                insight["adaptationFingerprint"] = fingerprint_value
-                insight["adaptationStatus"] = (
-                    "APPLIED" if fingerprint_value in applied else "ALREADY_APPLIED"
-                )
+                insight["adaptationFingerprint"] = item.get("fingerprint")
+                insight["adaptationStatus"] = _normalised_status(item.get("status"))
                 break
 
 
@@ -1066,39 +1309,32 @@ def ingest(
         insights = derive_insights(records)
         current = load_policy(directory)
         trade_insights = executed.derive_trade_insights(trade_records, summary, current)
-        policy, adaptations = next_policy(records, current, trades=trade_records)
+        # The candidate is only a nomination; it becomes live on approval.
+        _candidate, adaptations = next_policy(records, current, trades=trade_records)
         timestamp = _utc_now(now)
 
-        history = read_json(adaptations_path(directory), [])
-        if not isinstance(history, list):
-            history = []
-        known = {item.get("fingerprint") for item in history if isinstance(item, dict)}
-        applied: list[dict[str, Any]] = []
+        history = _load_history_list(directory)
+        known = {item.get("fingerprint") for item in history}
+        proposed: list[dict[str, Any]] = []
         for adaptation in adaptations:
             if adaptation["fingerprint"] in known:
                 continue
-            applied.append({**adaptation, "status": "APPLIED", "appliedAt": timestamp})
-            history.append(applied[-1])
+            proposed.append(
+                _proposal_record(adaptation, timestamp=timestamp, current=current)
+            )
+            history.append(proposed[-1])
             known.add(adaptation["fingerprint"])
 
-        if applied:
-            policy = IndependentPolicy(
-                version=f"policy-{timestamp[:10]}-{len(history)}",
-                pair_blocks=policy.pair_blocks,
-                regime_blocks=policy.regime_blocks,
-                min_bias=policy.min_bias,
-                min_confidence=policy.min_confidence,
-                derived_from=policy.derived_from,
-            )
-            save_policy(policy, directory)
+        if proposed:
+            # A proposal is inert: the live policy is unchanged until an
+            # operator approves it through :func:`activate`.
             atomic_write(adaptations_path(directory), history)
 
-        _link_adaptations(
-            insights,
-            history,
-            {item["fingerprint"] for item in applied},
-        )
+        _link_adaptations(insights, history)
 
+        history_by_fingerprint = {
+            item.get("fingerprint"): item for item in history if item.get("fingerprint")
+        }
         report = {
             "generatedAt": timestamp,
             "minEvidence": MIN_EVIDENCE,
@@ -1107,11 +1343,17 @@ def ingest(
             "summary": summary,
             "insights": insights,
             "adaptations": [
-                {**adaptation, "status": "APPLIED"}
-                if adaptation["fingerprint"] in {item["fingerprint"] for item in applied}
-                else {**adaptation, "status": "ALREADY_APPLIED"}
+                {
+                    **adaptation,
+                    "status": _normalised_status(
+                        history_by_fingerprint.get(adaptation["fingerprint"], {}).get(
+                            "status"
+                        )
+                    ),
+                }
                 for adaptation in adaptations
             ],
+            "policyHistory": load_policy_history(20, directory),
             "executed": {
                 **executed.summarise_trades(trade_records),
                 "insights": trade_insights,
@@ -1122,7 +1364,9 @@ def ingest(
                 "minTradeAdaptationEvidence": MIN_TRADE_ADAPTATION_EVIDENCE,
             },
             "executedCount": len(trade_records),
-            "policy": policy.as_dict(),
+            # The live configuration the generator uses. ``next_policy`` only
+            # nominates proposals; an unapproved proposal must not appear here.
+            "policy": current.as_dict(),
         }
         atomic_write(learning_path(directory), report)
         return {
@@ -1130,7 +1374,8 @@ def ingest(
             "unchanged": unchanged,
             "conflicts": conflicts,
             "rejected": rejected,
-            "applied": len(applied),
+            "applied": 0,
+            "proposed": len(proposed),
             "report": report,
             "tradesIngested": trade_result["ingested"],
             "tradesUnchanged": trade_result["unchanged"],

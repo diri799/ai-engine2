@@ -12,14 +12,15 @@ from datetime import timedelta
 
 import pytest
 
+from app.config import get_settings
 from app.data.schemas import AnalysisRequest
 from app.data.validation import HTF_CONTEXT, prepare
 from app.engines.base import EngineAssessment
 from app.engines.regime_engine import analyse_regime
 from app.features.indicators import add_indicators, session_for
 from app.features.market_structure import analyse
-from app.independent import decide_independent
-from app.independent.policy import IndependentPolicy
+from app.independent import decide_independent, learning
+from app.independent.policy import IndependentPolicy, load_policy
 from app.strategies.pipeline import run_analysis
 from tests.helpers import BASE, request_from_closes, trending_closes
 
@@ -94,6 +95,32 @@ def _choppy_payload() -> dict:
     return request_from_closes(
         [1.1000 + 0.0004 * math.sin(2 * math.pi * index / 16) for index in range(260)]
     )
+
+
+@pytest.fixture
+def learning_store(tmp_path, monkeypatch):
+    target = tmp_path / "artifacts"
+    target.mkdir()
+    monkeypatch.setenv("ARTIFACT_DIR", str(target))
+    get_settings.cache_clear()
+    yield target / "independent"
+    get_settings.cache_clear()
+
+
+def _weak_outcome(index: int) -> dict:
+    win = index % 4 == 0
+    return {
+        "predictionId": f"pred-EURUSD-{index:03d}",
+        "pair": "EUR/USD",
+        "timeframe": "1h",
+        "direction": "BUY",
+        "action": "BUY",
+        "regime": "trending_bull",
+        "session": "london",
+        "status": "TARGET_REACHED" if win else "STOP_REACHED",
+        "realizedR": 2.0 if win else -1.0,
+        "resolvedAt": f"2026-10-{1 + index // 24:02d}T{index % 24:02d}:00:00+00:00",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -422,3 +449,40 @@ def test_learning_policy_withholds_a_regime_with_measured_negative_expectancy():
     assert decision.action == "NO_TRADE"
     assert decision.levels is None
     assert any(regime.label in veto for veto in decision.vetoes)
+
+
+def test_only_an_approved_adaptation_changes_the_next_independent_decision(learning_store):
+    payload = _up_payload()
+    assessments = [
+        _assessment("market_structure", "BUY", 0.8, 0.7),
+        _assessment("statistical", "BUY", 0.5, 0.5),
+    ]
+    baseline = _decide(payload, assessments, load_policy(learning_store))
+    assert baseline.action == "BUY"
+
+    learning.ingest(
+        [_weak_outcome(index) for index in range(30)], directory=learning_store
+    )
+    # A proposal on its own changes nothing about how the next prediction is made.
+    proposed = load_policy(learning_store)
+    assert proposed.pair_blocks == ()
+    assert _decide(payload, assessments, proposed).action == "BUY"
+
+    fingerprint = next(
+        str(item["fingerprint"])
+        for item in learning.load_history(100, learning_store)
+        if item["kind"] == "BLOCK_PAIR"
+    )
+    learning.activate(
+        fingerprint, approved_by="operator-1", directory=learning_store
+    )
+    approved = load_policy(learning_store)
+    assert approved.pair_blocks == ("EUR/USD",)
+    assert approved.version != proposed.version
+
+    after = _decide(payload, assessments, approved)
+    assert after.action == "NO_TRADE"
+    assert after.direction == "NONE"
+    assert any("learning policy" in veto for veto in after.vetoes)
+    # The prediction records the exact configuration that produced it.
+    assert after.policy_version == approved.version
