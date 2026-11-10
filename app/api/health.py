@@ -10,8 +10,9 @@ import time
 
 from fastapi import APIRouter
 
-from app.config import ENGINE_VERSION
+from app.config import ENGINE_VERSION, FEATURE_SCHEMA_VERSION
 from app.data.schemas import HealthResponse
+from app.independent.features import FEATURE_SCHEMA as INDEPENDENT_FEATURE_SCHEMA
 from app.models.inference import model_service
 
 router = APIRouter()
@@ -27,4 +28,6 @@ def health() -> HealthResponse:
         version=ENGINE_VERSION,
         activeModel=status.get("version"),
         uptimeSeconds=round(time.monotonic() - _STARTED_AT, 2),
+        featureSchemaVersion=FEATURE_SCHEMA_VERSION,
+        independentFeatureSchemaVersion=INDEPENDENT_FEATURE_SCHEMA,
     )

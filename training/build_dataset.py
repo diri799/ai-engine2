@@ -20,14 +20,15 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 from app.config import FEATURE_SCHEMA_VERSION, STRATEGY_VERSION, get_settings
 from app.data.schemas import StrategyConfig, Timeframe
+from app.evaluation.dataset_quality import assess_dataset_quality
 from app.evaluation.labels import label_candidate
 from app.features.feature_builder import FEATURE_NAMES, build_features
 from app.features.indicators import add_indicators, session_for
@@ -82,6 +83,7 @@ def build(
     scored = 0
     below_min_score = 0
     unresolved = 0
+    outcome_counts: Counter[str] = Counter()
     for (pair, timeframe), export in sorted(exports.items()):
         if timeframes and timeframe not in timeframes:
             continue
@@ -135,6 +137,7 @@ def build(
                     below_min_score += 1
                     continue
                 label = label_candidate(frame, signal_index, candidate, horizon)
+                outcome_counts[label.outcome] += 1
                 if label.label is None:
                     unresolved += 1
                     continue
@@ -170,13 +173,42 @@ def build(
     with gzip.open(path, "wt", encoding="utf-8", newline="") as handle:
         dataset.to_csv(handle, index=False)
 
+    label_counts = {
+        str(key): int(value) for key, value in dataset["label"].value_counts().items()
+    }
+    ambiguous = int(outcome_counts.get("ambiguous", 0))
+    exclusions = {
+        "total": below_min_score + unresolved,
+        "byReason": {
+            "skipped_series": len(skipped_frames),
+            "below_min_score": below_min_score,
+            "ambiguous_label": ambiguous,
+            "unresolved_label": unresolved - ambiguous,
+        },
+        "series": skipped_frames,
+    }
+    settings = get_settings()
+    quality = assess_dataset_quality(
+        dataset,
+        feature_names=FEATURE_NAMES,
+        dataset_feature_schema=FEATURE_SCHEMA_VERSION,
+        served_feature_schema=FEATURE_SCHEMA_VERSION,
+        label_counts=label_counts,
+        exclusions=exclusions,
+        min_samples=settings.train_min_samples,
+        min_decisive=settings.train_min_decisive,
+        duplicate_keys=("pair", "timeframe", "signalTime", "setupType", "direction", "entryType"),
+    )
+
     meta = {
         "version": version,
-        "path": str(path.relative_to(get_settings().artifact_dir))
-        if path.is_relative_to(get_settings().artifact_dir)
+        "path": str(path.relative_to(settings.artifact_dir))
+        if path.is_relative_to(settings.artifact_dir)
         else str(path),
+        "modelFamily": "technique",
         "sampleCount": int(len(dataset)),
-        "labelCounts": {str(key): int(value) for key, value in dataset["label"].value_counts().items()},
+        "decisiveCount": quality["decisiveCount"],
+        "labelCounts": label_counts,
         "pairCount": int(dataset["pair"].nunique()),
         "pairs": sorted(dataset["pair"].unique().tolist()),
         "timeframes": sorted(dataset["timeframe"].unique().tolist()),
@@ -202,9 +234,12 @@ def build(
             "candidatesUnresolved": unresolved,
             "skippedFrames": skipped_frames,
         },
+        "outcomeCounts": dict(outcome_counts),
+        "exclusions": exclusions,
+        "qualityChecks": quality,
         "composition": _composition(dataset),
         "sourceSeries": source_series,
-        "featureAudit": _feature_audit(dataset),
+        "featureAudit": quality["featureAudit"],
     }
     meta_path = output_dir / f"{version}.meta.json"
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -213,16 +248,26 @@ def build(
             "version": version,
             "path": meta["path"],
             "sampleCount": meta["sampleCount"],
+            "decisiveCount": meta["decisiveCount"],
             "pairCount": meta["pairCount"],
+            "pairs": meta["pairs"],
+            "timeframes": meta["timeframes"],
             "windowStart": meta["windowStart"],
             "windowEnd": meta["windowEnd"],
             "featureSchemaVersion": FEATURE_SCHEMA_VERSION,
             "labelDefinition": LABEL_DEFINITION,
+            "labelCounts": label_counts,
+            "strategyVersion": STRATEGY_VERSION,
+            "modelFamily": "technique",
             "checksum": meta["checksum"],
             "createdAt": meta["createdAt"],
+            "qualityChecks": quality,
+            "exclusions": exclusions,
+            "validatedAt": quality["validatedAt"],
         }
     )
     print(f"dataset {version}: {len(dataset)} samples, label counts {meta['labelCounts']}")
+    print(f"dataset quality: {quality['status']} ({', '.join(quality['blockers']) or 'no blockers'})")
     print(f"composition by timeframe: { {tf: entry['samples'] for tf, entry in meta['composition']['byTimeframe'].items()} }")
     print(f"composition by pair: { {pair: entry['samples'] for pair, entry in meta['composition']['byPair'].items()} }")
     audit = meta["featureAudit"]
@@ -251,26 +296,6 @@ def _composition(dataset: pd.DataFrame) -> dict[str, object]:
         "byTimeframe": by_timeframe,
         "byPair": by_pair,
         "byPairTimeframe": by_pair_timeframe,
-    }
-
-
-def _feature_audit(dataset: pd.DataFrame) -> dict[str, object]:
-    nan_counts = {
-        name: int(dataset[name].isna().sum())
-        for name in FEATURE_NAMES
-        if bool(dataset[name].isna().any())
-    }
-    inf_counts = {
-        name: int(np.isinf(dataset[name].to_numpy(dtype=float)).sum())
-        for name in FEATURE_NAMES
-        if bool(np.isinf(dataset[name].to_numpy(dtype=float)).any())
-    }
-    constant = [name for name in FEATURE_NAMES if dataset[name].nunique(dropna=False) <= 1]
-    return {
-        "nanCounts": nan_counts,
-        "infiniteCounts": inf_counts,
-        "constantFeatures": constant,
-        "allFinite": not inf_counts,
     }
 
 

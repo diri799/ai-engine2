@@ -22,6 +22,7 @@ import joblib
 import numpy as np
 
 from app.config import get_settings
+from app.evaluation.dataset_quality import require_validated_dataset
 from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA
 from app.models import registry
 from app.models.calibration import calibration_report, fit_calibrator
@@ -74,11 +75,7 @@ def run(
             "Dataset is not an independent model dataset; build it with "
             "training.build_independent_dataset."
         )
-    if meta.get("featureSchemaVersion") != FEATURE_SCHEMA:
-        raise SystemExit(
-            f"Dataset feature schema {meta.get('featureSchemaVersion')!r} does not match "
-            f"{FEATURE_SCHEMA!r}; rebuild it with the current independent feature builder."
-        )
+    require_validated_dataset(meta, expected_feature_schema=FEATURE_SCHEMA, path=dataset_path)
     if timeframes:
         frame = frame.loc[frame["timeframe"].astype(str).isin(timeframes)].reset_index(drop=True)
         if frame.empty:

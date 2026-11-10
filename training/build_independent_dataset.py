@@ -38,7 +38,6 @@ from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 from app.config import get_settings
@@ -46,6 +45,7 @@ from app.data.schemas import DataQuality, Timeframe
 from app.engines.market_structure_engine import analyse_market_structure
 from app.engines.regime_engine import analyse_regime
 from app.engines.statistical_engine import analyse_statistical
+from app.evaluation.dataset_quality import assess_dataset_quality
 from app.features.indicators import add_indicators, session_for
 from app.features.market_structure import analyse
 from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA, MIN_BARS
@@ -133,6 +133,7 @@ def build(
     unresolved = 0
     missing_features = 0
     veto_counts: Counter[str] = Counter()
+    outcome_counts: Counter[str] = Counter()
     horizon_bounds: list[int] = []
 
     for (pair, timeframe), export in sorted(exports.items()):
@@ -227,6 +228,7 @@ def build(
                 target=float(levels.takeProfits[0]),
                 horizon_bars=levels.holdingHorizonBars,
             )
+            outcome_counts[label.outcome] += 1
             if label.label is None:
                 unresolved += 1
                 continue
@@ -277,16 +279,45 @@ def build(
     with gzip.open(path, "wt", encoding="utf-8", newline="") as handle:
         dataset.to_csv(handle, index=False)
 
+    label_counts = {
+        str(key): int(value) for key, value in dataset["label"].value_counts().items()
+    }
+    ambiguous = int(outcome_counts.get("ambiguous", 0))
+    exclusions = {
+        "total": declined + unresolved,
+        "byReason": {
+            "declined_no_trade": declined,
+            "ambiguous_label": ambiguous,
+            "unresolved_label": unresolved - ambiguous,
+            "skipped_series": len(skipped_frames),
+        },
+        "noTradeReasons": dict(veto_counts.most_common(12)),
+        "series": skipped_frames,
+    }
+    settings = get_settings()
+    quality = assess_dataset_quality(
+        dataset,
+        feature_names=FEATURE_NAMES,
+        dataset_feature_schema=FEATURE_SCHEMA,
+        served_feature_schema=FEATURE_SCHEMA,
+        label_counts=label_counts,
+        exclusions=exclusions,
+        min_samples=settings.train_min_samples,
+        min_decisive=settings.train_min_decisive,
+        duplicate_keys=("pair", "timeframe", "signalTime"),
+    )
+
     meta = {
         "version": version,
-        "path": str(path.relative_to(get_settings().artifact_dir))
-        if path.is_relative_to(get_settings().artifact_dir)
+        "path": str(path.relative_to(settings.artifact_dir))
+        if path.is_relative_to(settings.artifact_dir)
         else str(path),
         "modelFamily": "independent",
         "predictionSource": "INDEPENDENT_AI",
         "modelVersionBasis": MODEL_VERSION,
         "sampleCount": int(len(dataset)),
-        "labelCounts": {str(key): int(value) for key, value in dataset["label"].value_counts().items()},
+        "decisiveCount": quality["decisiveCount"],
+        "labelCounts": label_counts,
         "pairCount": int(dataset["pair"].nunique()),
         "pairs": sorted(dataset["pair"].unique().tolist()),
         "timeframes": sorted(dataset["timeframe"].unique().tolist()),
@@ -324,9 +355,12 @@ def build(
             "noTradeReasons": dict(veto_counts.most_common(12)),
             "skippedFrames": skipped_frames,
         },
+        "outcomeCounts": dict(outcome_counts),
+        "exclusions": exclusions,
+        "qualityChecks": quality,
         "composition": _composition(dataset),
         "sourceSeries": source_series,
-        "featureAudit": _feature_audit(dataset),
+        "featureAudit": quality["featureAudit"],
     }
     meta_path = output_dir / f"{version}.meta.json"
     meta_path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -335,20 +369,32 @@ def build(
             "version": version,
             "path": meta["path"],
             "sampleCount": meta["sampleCount"],
+            "decisiveCount": meta["decisiveCount"],
             "pairCount": meta["pairCount"],
+            "pairs": meta["pairs"],
+            "timeframes": meta["timeframes"],
             "windowStart": meta["windowStart"],
             "windowEnd": meta["windowEnd"],
             "featureSchemaVersion": FEATURE_SCHEMA,
             "labelDefinition": LABEL_DEFINITION,
-            "checksum": meta["checksum"],
-            "createdAt": meta["createdAt"],
+            "labelCounts": label_counts,
+            "modelVersionBasis": MODEL_VERSION,
             "modelFamily": "independent",
             "predictionSource": "INDEPENDENT_AI",
+            "checksum": meta["checksum"],
+            "createdAt": meta["createdAt"],
+            "qualityChecks": quality,
+            "exclusions": exclusions,
+            "validatedAt": quality["validatedAt"],
         }
     )
     print(
         f"independent dataset {version}: {len(dataset)} samples, "
         f"label counts {meta['labelCounts']}"
+    )
+    print(
+        "dataset quality: "
+        f"{quality['status']} ({', '.join(quality['blockers']) or 'no blockers'})"
     )
     print(
         "sampling: "
@@ -375,24 +421,6 @@ def _composition(dataset: pd.DataFrame) -> dict[str, object]:
             f"{pair}|{timeframe}": summary(group)
             for (pair, timeframe), group in dataset.groupby(["pair", "timeframe"])
         },
-    }
-
-
-def _feature_audit(dataset: pd.DataFrame) -> dict[str, object]:
-    nan_counts = {
-        name: int(dataset[name].isna().sum()) for name in FEATURE_NAMES if dataset[name].isna().any()
-    }
-    inf_counts = {
-        name: int(np.isinf(dataset[name].to_numpy(dtype=float)).sum())
-        for name in FEATURE_NAMES
-        if np.isinf(dataset[name].to_numpy(dtype=float)).any()
-    }
-    constant = [name for name in FEATURE_NAMES if dataset[name].nunique(dropna=False) <= 1]
-    return {
-        "nanCounts": nan_counts,
-        "infiniteCounts": inf_counts,
-        "constantFeatures": constant,
-        "allFinite": not inf_counts,
     }
 
 

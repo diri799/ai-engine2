@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer
 
@@ -425,6 +425,12 @@ class ModelArtifactInfo(BaseModel):
     metrics: dict[str, float | str | None]
     datasetVersion: str | None = None
     evaluations: list[ModelEvaluation] = Field(default_factory=list)
+    timeframes: list[str] = Field(default_factory=list)
+    modelFamily: str | None = None
+    predictionSource: str | None = None
+    promotionGates: dict[str, bool | str] | None = None
+    activationBlocked: bool | None = None
+    activationBlockedReason: str | None = None
 
 
 class DatasetInfo(BaseModel):
@@ -438,6 +444,16 @@ class DatasetInfo(BaseModel):
     labelDefinition: str
     checksum: str
     createdAt: str
+    decisiveCount: int | None = None
+    pairs: list[str] = Field(default_factory=list)
+    timeframes: list[str] = Field(default_factory=list)
+    labelCounts: dict[str, int] = Field(default_factory=dict)
+    strategyVersion: str | None = None
+    modelFamily: str | None = None
+    predictionSource: str | None = None
+    qualityChecks: dict[str, Any] | None = None
+    exclusions: dict[str, Any] | None = None
+    validatedAt: str | None = None
 
 
 class ModelRegistryResponse(BaseModel):
@@ -452,3 +468,5 @@ class HealthResponse(BaseModel):
     version: str
     activeModel: str | None
     uptimeSeconds: float
+    featureSchemaVersion: str
+    independentFeatureSchemaVersion: str

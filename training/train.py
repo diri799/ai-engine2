@@ -47,6 +47,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.utils.class_weight import compute_sample_weight
 
 from app.config import FEATURE_SCHEMA_VERSION, get_settings
+from app.evaluation.dataset_quality import require_validated_dataset
 from app.evaluation.metrics import classification_metrics
 from app.evaluation.walk_forward import evaluate as walk_forward_evaluate
 from app.features.feature_builder import FEATURE_NAMES
@@ -373,6 +374,7 @@ def main() -> None:
 
     path = args.dataset or latest_dataset(settings.artifact_dir / "datasets")
     frame, meta = load_dataset(path)
+    require_validated_dataset(meta, expected_feature_schema=FEATURE_SCHEMA_VERSION, path=path)
     if args.timeframe:
         frame = frame.loc[frame["timeframe"].astype(str).isin(args.timeframe)].reset_index(drop=True)
         if frame.empty:

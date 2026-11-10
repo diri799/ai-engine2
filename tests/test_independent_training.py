@@ -15,8 +15,10 @@ import pandas as pd
 import pytest
 
 from app.config import get_settings
+from app.evaluation.dataset_quality import assess_dataset_quality
 from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA
 from app.models import registry
+from training.common import dataset_checksum
 from training.train_independent import ACTIVATION_BLOCK, run
 
 START = pd.Timestamp("2026-01-05T00:00:00+00:00")
@@ -39,10 +41,11 @@ def _dataset(
     name: str = "dsi-fixture",
     model_family: str = "independent",
     feature_schema: str = FEATURE_SCHEMA,
+    labels_all_one: bool = False,
 ) -> Path:
     rows: list[dict[str, object]] = []
     for index in range(samples):
-        label = 1 if (index * 37) % 100 < 50 else 0
+        label = 1 if labels_all_one or (index * 37) % 100 < 50 else 0
         row: dict[str, object] = {
             "pair": "EUR/USD",
             "timeframe": "1h",
@@ -63,7 +66,22 @@ def _dataset(
     datasets = root / "datasets"
     datasets.mkdir(parents=True, exist_ok=True)
     path = datasets / f"{name}.csv.gz"
-    pd.DataFrame(rows).to_csv(path, index=False)
+    frame = pd.DataFrame(rows)
+    frame.to_csv(path, index=False)
+
+    label_counts = {str(key): int(value) for key, value in frame["label"].value_counts().items()}
+    exclusions = {"total": 0, "byReason": {"fixture_filtered": 0}}
+    quality = assess_dataset_quality(
+        frame,
+        feature_names=FEATURE_NAMES,
+        dataset_feature_schema=feature_schema,
+        served_feature_schema=FEATURE_SCHEMA,
+        label_counts=label_counts,
+        exclusions=exclusions,
+        min_samples=60,
+        min_decisive=60,
+        duplicate_keys=("pair", "timeframe", "signalTime"),
+    )
     path.with_suffix("").with_suffix(".meta.json").write_text(
         json.dumps(
             {
@@ -71,6 +89,11 @@ def _dataset(
                 "modelFamily": model_family,
                 "featureSchemaVersion": feature_schema,
                 "sampleCount": samples,
+                "decisiveCount": quality["decisiveCount"],
+                "labelCounts": label_counts,
+                "checksum": dataset_checksum(path),
+                "exclusions": exclusions,
+                "qualityChecks": quality,
             }
         ),
         encoding="utf-8",
@@ -143,10 +166,7 @@ def test_training_rejects_a_feature_schema_mismatch(artifact_dir: Path) -> None:
 def test_training_rejects_a_dataset_without_labels_from_both_classes(
     artifact_dir: Path,
 ) -> None:
-    path = _dataset(artifact_dir)
-    frame = pd.read_csv(path)
-    frame["label"] = 1
-    frame.to_csv(path, index=False)
+    path = _dataset(artifact_dir, labels_all_one=True)
 
-    with pytest.raises(SystemExit, match="single class"):
+    with pytest.raises(SystemExit, match="quality checks"):
         run(path, model_type="logistic", horizon=12)

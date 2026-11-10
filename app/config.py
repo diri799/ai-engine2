@@ -63,6 +63,7 @@ class Settings:
     active_model_version: str | None
     train_horizon_bars: int
     train_min_samples: int
+    train_min_decisive: int
 
 
 @lru_cache(maxsize=1)
@@ -85,4 +86,5 @@ def get_settings() -> Settings:
         active_model_version=os.getenv("ACTIVE_MODEL_VERSION") or None,
         train_horizon_bars=int(os.getenv("TRAIN_HORIZON_BARS", "12")),
         train_min_samples=int(os.getenv("TRAIN_MIN_SAMPLES", "60")),
+        train_min_decisive=int(os.getenv("TRAIN_MIN_DECISIVE", "60")),
     )

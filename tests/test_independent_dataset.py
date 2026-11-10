@@ -237,11 +237,25 @@ def test_build_samples_every_bar_from_independent_engines_only(
     assert meta["labelCounts"] == {
         str(key): int(value) for key, value in dataset["label"].value_counts().items()
     }
+    assert meta["decisiveCount"] == len(dataset)
+    assert meta["qualityChecks"]["status"] in {"PASS", "FAIL"}
+    assert {check["key"] for check in meta["qualityChecks"]["checks"]} >= {
+        "feature_schema",
+        "duplicate_rows",
+        "label_classes",
+        "decisive_count",
+    }
+    assert meta["exclusions"]["byReason"]["declined_no_trade"] > 0
+    assert meta["outcomeCounts"]
 
     registry = json.loads((artifact_dir / "registry.json").read_text(encoding="utf-8"))
     assert registry["activeVersion"] is None
     registered = next(item for item in registry["datasets"] if item["version"] == meta["version"])
     assert registered["modelFamily"] == "independent"
+    assert registered["decisiveCount"] == meta["decisiveCount"]
+    assert registered["qualityChecks"]["status"] == meta["qualityChecks"]["status"]
+    assert registered["pairs"] == meta["pairs"]
+    assert registered["timeframes"] == meta["timeframes"]
 
 
 def test_build_requires_enough_warmup(tmp_path: Path, artifact_dir: Path) -> None:
