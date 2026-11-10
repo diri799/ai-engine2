@@ -33,35 +33,35 @@ def test_stop_is_a_loss():
 
 def test_expired_after_entry_is_reported_but_not_a_loss():
     stat = _stat("pair", "EUR/USD", [_row("EXPIRED", True, -0.2)])
-    assert (stat.wins, stat.losses, stat.not_filled) == (0, 0, 0)
-    assert (stat.loss_expired, stat.decisive, stat.expectancy_r) == (1, 0, None)
+    assert (stat.wins, stat.losses, stat.entry_not_reached) == (0, 0, 0)
+    assert (stat.expired_after_entry, stat.decisive, stat.expectancy_r) == (1, 0, None)
 
 
 def test_expired_without_entry_is_not_filled():
     stat = _stat("pair", "EUR/USD", [_row("EXPIRED", False, None)])
-    assert (stat.wins, stat.losses, stat.not_filled) == (0, 0, 1)
+    assert (stat.wins, stat.losses, stat.entry_not_reached) == (0, 0, 1)
 
 
 def test_expired_after_entry_status_is_reported_but_not_a_loss():
     stat = _stat("pair", "EUR/USD", [_row("EXPIRED_AFTER_ENTRY", True, 0.4)])
-    assert (stat.losses, stat.not_filled, stat.loss_expired) == (0, 0, 1)
+    assert (stat.losses, stat.entry_not_reached, stat.expired_after_entry) == (0, 0, 1)
     assert stat.expectancy_r is None
 
 
 def test_entry_not_reached_is_never_a_loss():
     stat = _stat("pair", "EUR/USD", [_row("ENTRY_NOT_REACHED", False, None)])
-    assert (stat.wins, stat.losses, stat.not_filled) == (0, 0, 1)
+    assert (stat.wins, stat.losses, stat.entry_not_reached) == (0, 0, 1)
     assert (stat.decisive, stat.win_rate) == (0, None)
 
 
 def test_ambiguous_with_entry_is_not_a_loss_and_has_no_expectancy():
     stat = _stat("pair", "EUR/USD", [_row("AMBIGUOUS", True, None)])
-    assert (stat.losses, stat.loss_ambiguous, stat.expectancy_r) == (0, 1, None)
+    assert (stat.losses, stat.ambiguous, stat.expectancy_r) == (0, 1, None)
 
 
 def test_ambiguous_without_entry_is_not_filled():
     stat = _stat("pair", "EUR/USD", [_row("AMBIGUOUS", False, None)])
-    assert (stat.losses, stat.not_filled) == (0, 1)
+    assert (stat.losses, stat.entry_not_reached) == (0, 1)
 
 
 def test_a_barrier_status_without_a_fill_is_not_decisive():
@@ -71,7 +71,7 @@ def test_a_barrier_status_without_a_fill_is_not_decisive():
 
 def test_invalidated_is_not_filled():
     stat = _stat("pair", "EUR/USD", [_row("INVALIDATED", False, None)])
-    assert (stat.losses, stat.not_filled) == (0, 1)
+    assert (stat.losses, stat.invalidated, stat.entry_not_reached) == (0, 1, 0)
 
 
 def test_data_insufficient_is_not_filled_and_not_scored():
@@ -107,12 +107,15 @@ def test_loss_breakdown_and_scored():
             _row("TARGET_REACHED", True, 2.0),
         ],
     )
-    assert (stat.loss_stop, stat.loss_expired, stat.loss_ambiguous) == (1, 1, 1)
     # Only the stop and the target are decisive; the other two are reported.
-    assert (stat.wins, stat.losses, stat.scored) == (1, 1, 2)
+    assert (stat.wins, stat.losses, stat.decisive) == (1, 1, 2)
+    assert (stat.expired_after_entry, stat.ambiguous) == (1, 1)
+    assert stat.entry_reached == 4
     assert stat.win_rate == 0.5
     # Expectancy covers the decisive outcomes only, never the excluded rows.
     assert (stat.expectancy_r, stat.total_r) == (0.5, 1.0)
+    assert stat.profit_factor == 2.0
+    assert stat.insufficient is True
 
 
 def test_old_record_without_entry_reached_defaults_by_status():
@@ -169,7 +172,11 @@ def test_ingest_corrects_entry_reached_on_stored_expiry(tmp_path):
     assert stored.entry_reached is True
     overall = learning.summarise([stored])["overall"]
     # An entered expiry is reported, but it is not a win or a loss.
-    assert (overall["losses"], overall["lossExpired"], overall["notFilled"]) == (0, 1, 0)
+    assert (
+        overall["losses"],
+        overall["expiredAfterEntry"],
+        overall["entryNotReached"],
+    ) == (0, 1, 0)
 
 
 def test_ingest_accepts_a_corrected_verdict_carrying_its_evaluator_version(tmp_path):
@@ -220,7 +227,7 @@ def test_non_boolean_entry_reached_is_rejected():
         )
 
 
-def test_legacy_scope_stat_loads_with_zeroed_counters():
+def test_legacy_scope_stat_loads_with_canonical_defaults():
     from app.independent.learning import ScopeStat
 
     stat = ScopeStat.from_dict(
@@ -228,7 +235,11 @@ def test_legacy_scope_stat_loads_with_zeroed_counters():
          "decisive": 2, "wins": 1, "losses": 1, "winRate": 0.5,
          "expectancyR": 0.2, "totalR": 0.4}
     )
-    assert (stat.not_filled, stat.loss_stop, stat.loss_expired, stat.loss_ambiguous, stat.scored) == (0, 0, 0, 0, 0)
+    # Decisive rows must have been entered, so a legacy payload still reports
+    # two entries instead of silently claiming zero activity.
+    assert (stat.entry_reached, stat.entry_not_reached) == (2, 0)
+    assert (stat.expired_after_entry, stat.ambiguous, stat.decisive) == (0, 0, 2)
+    assert stat.insufficient is True
 
 
 def _drift_row(index: int, status: str, realized_r: float) -> VerifiedOutcome:
@@ -269,7 +280,7 @@ def test_drift_ignores_a_not_filled_expiry():
         entry_reached=False,
     )
 
-    assert _stat("overall", "all", scored).scored == 50
+    assert _stat("overall", "all", scored).decisive == 50
     # The not-filled expiry is the only negative value, so it cannot move drift.
     assert _drift_insight([*scored, not_filled]) is None
     # Control: a decisive loss at the same point in the window does move drift.

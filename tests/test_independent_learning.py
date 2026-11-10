@@ -108,6 +108,20 @@ def test_summary_groups_by_pair_timeframe_regime_direction_and_session():
     assert [entry["decisive"] for entry in summary["byRegime"]] == [2]
 
 
+def test_regime_buckets_are_normalised_and_flagged_by_taxonomy():
+    records = [
+        learning.parse_outcome(_outcome(1, regime=" Strong_Bull ")),
+        learning.parse_outcome(_outcome(2, regime="trending_bull")),
+        learning.parse_outcome(_outcome(3, regime="")),
+    ]
+    stats = {entry["key"]: entry for entry in learning.summarise(records)["byRegime"]}
+
+    assert set(stats) == {"strong_bull", "trending_bull", "unknown"}
+    assert stats["strong_bull"]["recognised"] is True
+    assert stats["trending_bull"]["recognised"] is False
+    assert stats["unknown"]["recognised"] is False
+
+
 # ---------------------------------------------------------------------------
 # Evidence gates
 # ---------------------------------------------------------------------------

@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from app.engines.regime_engine import ALL_LABELS as REGIME_LABELS
 from app.independent import executed
 from app.independent.policy import (
     MAX_BIAS_FLOOR,
@@ -156,6 +157,23 @@ def parse_outcome(payload: dict[str, Any]) -> VerifiedOutcome:
     )
 
 
+ENTERED_CLASSES = (
+    "TARGET_REACHED",
+    "STOP_REACHED",
+    "EXPIRED_AFTER_ENTRY",
+    "AMBIGUOUS",
+)
+
+UNKNOWN_REGIME = "unknown"
+_KNOWN_REGIMES = frozenset(REGIME_LABELS)
+
+
+def _normalise_regime(value: str | None) -> str:
+    """Stable regime bucket key; empty labels are grouped under unknown."""
+    label = (value or "").strip().lower()
+    return label or UNKNOWN_REGIME
+
+
 @dataclass(frozen=True)
 class ScopeStat:
     scope: str
@@ -168,49 +186,88 @@ class ScopeStat:
     win_rate: float | None
     expectancy_r: float | None
     total_r: float | None
-    not_filled: int = 0
-    loss_stop: int = 0
-    loss_expired: int = 0
-    loss_ambiguous: int = 0
-    scored: int = 0
+    entry_reached: int = 0
+    entry_not_reached: int = 0
+    invalidated: int = 0
+    expired_after_entry: int = 0
+    ambiguous: int = 0
+    data_insufficient: int = 0
+    median_r: float | None = None
+    profit_factor: float | None = None
+    period_start: str | None = None
+    period_end: str | None = None
+    insufficient: bool = True
+    min_sample: int = MIN_EVIDENCE
+    #: Only set for regime buckets: False when the label is outside the taxonomy.
+    recognised: bool | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "scope": self.scope,
             "key": self.key,
+            "recognised": self.recognised,
             "sample": self.sample,
             "actionable": self.actionable,
             "decisive": self.decisive,
             "wins": self.wins,
             "losses": self.losses,
+            "entryReached": self.entry_reached,
+            "entryNotReached": self.entry_not_reached,
+            "invalidated": self.invalidated,
+            "expiredAfterEntry": self.expired_after_entry,
+            "ambiguous": self.ambiguous,
+            "dataInsufficient": self.data_insufficient,
             "winRate": self.win_rate,
             "expectancyR": self.expectancy_r,
+            "medianR": self.median_r,
             "totalR": self.total_r,
-            "notFilled": self.not_filled,
-            "lossStop": self.loss_stop,
-            "lossExpired": self.loss_expired,
-            "lossAmbiguous": self.loss_ambiguous,
-            "scored": self.scored,
+            "profitFactor": self.profit_factor,
+            "periodStart": self.period_start,
+            "periodEnd": self.period_end,
+            "insufficient": self.insufficient,
+            "minSample": self.min_sample,
         }
 
     @classmethod
     def from_dict(cls, entry: dict[str, Any]) -> "ScopeStat":
+        wins = int(entry["wins"])
+        losses = int(entry["losses"])
+        # Summaries stored before the canonical taxonomy carried the same
+        # information under loss* keys. Read them without rewriting history.
+        expired = int(entry.get("expiredAfterEntry", entry.get("lossExpired", 0)))
+        ambiguous = int(entry.get("ambiguous", entry.get("lossAmbiguous", 0)))
         return cls(
             scope=str(entry["scope"]),
             key=str(entry["key"]),
             sample=int(entry["sample"]),
             actionable=int(entry["actionable"]),
-            decisive=int(entry["decisive"]),
-            wins=int(entry["wins"]),
-            losses=int(entry["losses"]),
+            decisive=int(entry.get("decisive", entry.get("scored", wins + losses))),
+            wins=wins,
+            losses=losses,
             win_rate=entry.get("winRate"),
             expectancy_r=entry.get("expectancyR"),
             total_r=entry.get("totalR"),
-            not_filled=int(entry.get("notFilled", 0)),
-            loss_stop=int(entry.get("lossStop", 0)),
-            loss_expired=int(entry.get("lossExpired", 0)),
-            loss_ambiguous=int(entry.get("lossAmbiguous", 0)),
-            scored=int(entry.get("scored", 0)),
+            entry_reached=int(
+                entry.get("entryReached", wins + losses + expired + ambiguous)
+            ),
+            entry_not_reached=int(
+                entry.get("entryNotReached", entry.get("notFilled", 0))
+            ),
+            invalidated=int(entry.get("invalidated", 0)),
+            expired_after_entry=expired,
+            ambiguous=ambiguous,
+            data_insufficient=int(entry.get("dataInsufficient", 0)),
+            median_r=entry.get("medianR"),
+            profit_factor=entry.get("profitFactor"),
+            period_start=entry.get("periodStart"),
+            period_end=entry.get("periodEnd"),
+            insufficient=bool(entry.get("insufficient", True)),
+            min_sample=int(entry.get("minSample", MIN_EVIDENCE)),
+            recognised=(
+                entry["recognised"]
+                if isinstance(entry.get("recognised"), bool)
+                else None
+            ),
         )
 
 
@@ -226,11 +283,6 @@ def is_win(row: VerifiedOutcome) -> bool:
 
 def is_loss(row: VerifiedOutcome) -> bool:
     return outcome_class(row) == "STOP_REACHED"
-
-
-def is_not_filled(row: VerifiedOutcome) -> bool:
-    """True when no position could have existed, so the row is not a win or loss."""
-    return outcome_class(row) in {"ENTRY_NOT_REACHED", "INVALIDATED"}
 
 
 def outcome_class(row: VerifiedOutcome) -> str | None:
@@ -260,21 +312,35 @@ def outcome_class(row: VerifiedOutcome) -> str | None:
     return "DATA_INSUFFICIENT"
 
 
+def _median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return round(ordered[middle], 4)
+    return round((ordered[middle - 1] + ordered[middle]) / 2, 4)
+
+
 def _stat(scope: str, key: str, rows: list[VerifiedOutcome]) -> ScopeStat:
     classes = [outcome_class(row) for row in rows]
     wins = sum(1 for cls in classes if cls == "TARGET_REACHED")
-    loss_stop = sum(1 for cls in classes if cls == "STOP_REACHED")
-    loss_expired = sum(1 for cls in classes if cls == "EXPIRED_AFTER_ENTRY")
-    loss_ambiguous = sum(1 for cls in classes if cls == "AMBIGUOUS")
+    losses = sum(1 for cls in classes if cls == "STOP_REACHED")
     # Only target and stop after a valid entry decide a win or a loss. Entered
     # expiries and ambiguous barriers are reported separately, never scored.
-    losses = loss_stop
     scored = wins + losses
-    results = [
-        row.realized_r
-        for row, cls in zip(rows, classes)
-        if cls in DECISIVE_CLASSES and row.realized_r is not None
-    ]
+    decisive_rows = sorted(
+        (
+            row
+            for row, cls in zip(rows, classes)
+            if cls in DECISIVE_CLASSES and row.realized_r is not None
+        ),
+        key=lambda row: row.resolved_at or "",
+    )
+    results = [row.realized_r for row in decisive_rows if row.realized_r is not None]
+    positive = sum(value for value in results if value > 0)
+    negative = sum(value for value in results if value < 0)
+    stamps = sorted(row.resolved_at for row in rows if row.resolved_at)
     return ScopeStat(
         scope=scope,
         key=key,
@@ -285,12 +351,22 @@ def _stat(scope: str, key: str, rows: list[VerifiedOutcome]) -> ScopeStat:
         losses=losses,
         win_rate=round(wins / scored, 4) if scored else None,
         expectancy_r=_mean(results),
+        median_r=_median(results),
         total_r=round(sum(results), 4) if results else None,
-        not_filled=sum(1 for row in rows if is_not_filled(row)),
-        loss_stop=loss_stop,
-        loss_expired=loss_expired,
-        loss_ambiguous=loss_ambiguous,
-        scored=scored,
+        profit_factor=round(positive / abs(negative), 4) if negative < 0 else None,
+        entry_reached=sum(1 for cls in classes if cls in ENTERED_CLASSES),
+        entry_not_reached=sum(1 for cls in classes if cls == "ENTRY_NOT_REACHED"),
+        invalidated=sum(1 for cls in classes if cls == "INVALIDATED"),
+        expired_after_entry=sum(
+            1 for cls in classes if cls == "EXPIRED_AFTER_ENTRY"
+        ),
+        ambiguous=sum(1 for cls in classes if cls == "AMBIGUOUS"),
+        data_insufficient=sum(1 for cls in classes if cls == "DATA_INSUFFICIENT"),
+        period_start=stamps[0] if stamps else None,
+        period_end=stamps[-1] if stamps else None,
+        insufficient=scored < MIN_EVIDENCE,
+        min_sample=MIN_EVIDENCE,
+        recognised=(key in _KNOWN_REGIMES) if scope == "regime" else None,
     )
 
 
@@ -314,7 +390,10 @@ def summarise(records: Iterable[VerifiedOutcome]) -> dict[str, Any]:
             stat.as_dict() for stat in _group(rows, "timeframe", lambda row: row.timeframe)
         ],
         "byRegime": [
-            stat.as_dict() for stat in _group(rows, "regime", lambda row: row.regime)
+            stat.as_dict()
+            for stat in _group(
+                rows, "regime", lambda row: _normalise_regime(row.regime)
+            )
         ],
         "byDirection": [
             stat.as_dict()
