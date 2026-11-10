@@ -118,26 +118,48 @@ def test_training_registers_a_blocked_candidate_and_never_activates(
     assert entry["featureSchemaVersion"] == FEATURE_SCHEMA
     assert entry["activationBlocked"] is True
     assert entry["activationBlockedReason"] == ACTIVATION_BLOCK
-    assert "all" in entry["promotionGates"]
+    gates = entry["promotionGates"]
+    assert "all" in gates
+    assert gates["activationSupported"] is False
+    assert gates["all"] is False
+    assert entry["metrics"]["statisticalGatesPassed"] == bool(gates["all"])
+    for key in ("brierSkill", "aucLower", "decisionThreshold", "selectivePrecision"):
+        assert key in entry["metrics"]
 
     # Training must never change live behaviour.
     assert registry.active_version() is None
 
     assert result["decision"]["promoted"] is False
     assert result["decision"]["activationBlocked"] is True
+    assert result["decision"]["activationSupported"] is False
+    assert result["decision"]["statisticalGatesPassed"] is result["statisticalGatesPassed"]
     assert result["gates"]["all"] == entry["promotionGates"]["all"]
+    assert result["evaluation"]["thresholdSelection"]["selectedOn"] == "validation"
+    assert result["evaluation"]["selective"]["threshold"] == result["evaluation"]["decisionThreshold"]
+    assert len(result["evaluation"]["thresholdSweep"]) > 0
+    assert result["evaluation"]["aucInterval"]["lower"] is not None
 
     artifact = joblib.load(artifact_dir / "models" / f"{version}.joblib")
     assert artifact["feature_names"] == list(FEATURE_NAMES)
     assert artifact["feature_schema_version"] == FEATURE_SCHEMA
     assert artifact["model_family"] == "independent"
     assert artifact["activation_blocked"] is True
+    assert artifact["promotionGates"]["activationSupported"] is False
+    assert artifact["metrics"]["thresholdSelection"]["selectedOn"] == "validation"
+    assert artifact["metrics"]["selective"]["selected"] == result["evaluation"]["selective"]["selected"]
+    assert "thresholdSweep" in artifact["metrics"]
+    assert "aucInterval" in artifact["metrics"]
+    assert "walkForwardStability" in artifact["metrics"]
 
     report = Path(str(result["report"]))
     assert report.is_file()
     payload = json.loads(report.read_text(encoding="utf-8"))
     assert payload["modelFamily"] == "independent"
     assert payload["decision"]["promoted"] is False
+    assert payload["decision"]["activationSupported"] is False
+    assert payload["gates"]["activationSupported"] is False
+    assert payload["evaluation"]["decisionThreshold"] == result["evaluation"]["decisionThreshold"]
+    assert payload["evaluation"]["selective"]["precision"] == result["evaluation"]["selective"]["precision"]
 
 
 def test_an_independent_candidate_cannot_be_activated(artifact_dir: Path) -> None:

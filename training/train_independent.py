@@ -27,23 +27,32 @@ from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA
 from app.models import registry
 from app.models.calibration import calibration_report, fit_calibrator
 from app.evaluation.metrics import classification_metrics
+from app.evaluation.selective import (
+    brier_skill_score,
+    bootstrap_auc_interval,
+    fold_stability,
+    select_threshold,
+    selective_metrics,
+    threshold_sweep,
+)
 from app.evaluation.walk_forward import evaluate as walk_forward_evaluate
 from training.common import dataset_checksum
+from training.independent_gates import (
+    independent_promotion_gates,
+    statistical_gates_passed,
+)
 from training.train import (
     ALGORITHMS,
     MIN_TEST_SAMPLES,
     SLICE_MIN_SAMPLES,
-    decision_reason,
     fit_estimator,
     flat_metrics,
     load_dataset,
     make_estimator,
-    promotion_gates,
     review_blockers,
     select_on_validation,
     slice_diagnostics,
     time_aware_split,
-    timeframe_horizon_minutes,
 )
 
 ACTIVATION_BLOCK = (
@@ -51,6 +60,23 @@ ACTIVATION_BLOCK = (
     "generator still uses the transparent rule set, so adopting a trained "
     "artifact would change behaviour without an inference review."
 )
+
+
+def independent_decision_reason(statistical_ok: bool, blockers: list[str]) -> str:
+    if not statistical_ok:
+        return (
+            "One or more statistical gates failed; the candidate needs a richer "
+            "dataset or a better model before review."
+        )
+    if blockers:
+        return (
+            "Every statistical gate passed, but review blockers remain; activation "
+            "is still impossible until the independent inference path exists."
+        )
+    return (
+        "Every statistical gate passed. Activation stays blocked: the live generator "
+        "has no reviewed inference path for a trained artifact."
+    )
 
 
 def _minutes(timeframe: str) -> int:
@@ -118,6 +144,7 @@ def run(
 
     raw_val = estimator.predict_proba(X_val)[:, 1]
     calibrator = fit_calibrator(y_val, raw_val)
+    calibrated_val = calibrator.predict(raw_val)
     raw_all = estimator.predict_proba(X)[:, 1]
     calibrated_all = calibrator.predict(raw_all)
     raw_test = raw_all[test_idx]
@@ -139,22 +166,15 @@ def run(
         label_ends=splits.label_ends,
     )
 
-    # No independent model can be active: the registry refuses activation for
-    # this family. The gate therefore compares only against the coded floor.
-    gates = promotion_gates(
-        metrics,
-        calibration,
-        baseline_metrics,
-        walk_forward,
-        None,
-        int(test_idx.size),
-        settings.train_min_samples,
-    )
+    # The threshold is chosen on validation data only and then applied once to
+    # the test window, so the selective metrics stay out of sample.
+    threshold_selection = select_threshold(y_val, calibrated_val)
+    decision_threshold = float(threshold_selection["threshold"])
+    selective_test = selective_metrics(y_test, calibrated_test, decision_threshold)
+    threshold_sweep_test = threshold_sweep(y_test, calibrated_test)
+    auc_interval = bootstrap_auc_interval(y_test, calibrated_test, seed=seed)
+    stability = fold_stability(walk_forward["folds"])
 
-    version = f"ind-model-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-    model_dir = settings.artifact_dir / "models"
-    model_dir.mkdir(parents=True, exist_ok=True)
-    artifact_path = model_dir / f"{version}.joblib"
     split_meta = splits.metadata(frame)
     single_timeframe = len(trained_timeframes) == 1
     diagnostics = {
@@ -163,11 +183,34 @@ def run(
     }
     review = review_blockers(frame, test_idx, metrics, diagnostics, trained_timeframes)
 
+    gates = independent_promotion_gates(
+        metrics=metrics,
+        calibration=calibration,
+        baseline=baseline_metrics,
+        walk_forward=walk_forward,
+        selective=selective_test,
+        auc_interval=auc_interval,
+        stability=stability,
+        test_samples=int(test_idx.size),
+        min_samples=settings.train_min_samples,
+        diagnostics=diagnostics,
+        # The live generator has no reviewed inference path for an artifact.
+        activation_supported=False,
+    )
+    statistical_ok = statistical_gates_passed(gates)
+    skill = brier_skill_score(metrics.get("brier"), metrics.get("baseRate"))
+
+    version = f"ind-model-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+    model_dir = settings.artifact_dir / "models"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    artifact_path = model_dir / f"{version}.joblib"
+
     artifact_metrics = {
         **flat_metrics(metrics),
         "rawRocAuc": raw_metrics.get("rocAuc"),
         "rawBrier": raw_metrics.get("brier"),
         "noSkillBrier": review["noSkillBrier"],
+        "brierSkill": skill,
         "calibrationMethod": calibrator.method,
         "expectedCalibrationError": calibration.get("expectedCalibrationError"),
         "trainSamples": int(train_idx.size),
@@ -177,8 +220,16 @@ def run(
         "calibration": calibration,
         "baseline": flat_metrics(baseline_metrics),
         "walkForward": walk_forward.get("aggregate", {}),
+        "walkForwardStability": stability,
+        "aucInterval": auc_interval,
+        "thresholdSelection": {
+            key: value for key, value in threshold_selection.items() if key != "sweep"
+        },
+        "selective": selective_test,
+        "thresholdSweep": threshold_sweep_test,
         "slices": diagnostics,
         "reviewBlockers": review["blockers"],
+        "statisticalGatesPassed": statistical_ok,
     }
     artifact = {
         "model": estimator,
@@ -211,7 +262,14 @@ def run(
             "windowStart": timestamps[int(test_idx[0])],
             "windowEnd": timestamps[int(test_idx[-1])],
             "sampleSize": int(test_idx.size),
-            "metrics": flat_metrics(metrics),
+            "metrics": {
+                **flat_metrics(metrics),
+                "brierSkill": skill,
+                "selective": selective_test,
+                "aucLower": auc_interval.get("lower"),
+                "aucUpper": auc_interval.get("upper"),
+                "walkForwardStableFolds": stability.get("foldsAboveChance"),
+            },
         },
         {
             "kind": "BASELINE",
@@ -235,10 +293,12 @@ def run(
     decision = {
         "promoted": False,
         "gatesAllPassed": bool(gates["all"]),
+        "statisticalGatesPassed": statistical_ok,
         "reviewBlockers": review["blockers"],
+        "activationSupported": False,
         "activationBlocked": True,
         "activationBlockedReason": ACTIVATION_BLOCK,
-        "reason": decision_reason(bool(gates["all"]), review["blockers"]),
+        "reason": independent_decision_reason(statistical_ok, review["blockers"]),
     }
     report = {
         "model": version,
@@ -262,6 +322,15 @@ def run(
         "algorithm": model_type,
         "algorithmSelection": selection,
         "splits": split_meta,
+        "evaluation": {
+            "decisionThreshold": decision_threshold,
+            "thresholdSelection": threshold_selection,
+            "selective": selective_test,
+            "thresholdSweep": threshold_sweep_test,
+            "aucInterval": auc_interval,
+            "brierSkill": skill,
+            "walkForwardStability": stability,
+        },
         "metrics": {
             "testRaw": flat_metrics(raw_metrics),
             "testCalibrated": flat_metrics(metrics),
@@ -291,8 +360,15 @@ def run(
         "horizonBars": horizon_bars,
         "baselineAuc": baseline_metrics.get("rocAuc"),
         "walkForwardAuc": walk_forward.get("aggregate", {}).get("meanAuc"),
+        "walkForwardStableFolds": stability.get("foldsAboveChance"),
         "selectedAlgorithm": model_type,
         "noSkillBrier": review["noSkillBrier"],
+        "brierSkill": skill,
+        "aucLower": auc_interval.get("lower"),
+        "decisionThreshold": decision_threshold,
+        "selectivePrecision": selective_test.get("precision"),
+        "selectiveCoverage": selective_test.get("coverage"),
+        "statisticalGatesPassed": statistical_ok,
     }
     registry.upsert_model(
         {
@@ -332,7 +408,19 @@ def run(
         "calibration": calibration,
         "baseline": flat_metrics(baseline_metrics),
         "walkForward": walk_forward["aggregate"],
+        "walkForwardStability": stability,
+        "evaluation": {
+            "decisionThreshold": decision_threshold,
+            "thresholdSelection": {
+                key: value for key, value in threshold_selection.items() if key != "sweep"
+            },
+            "selective": selective_test,
+            "thresholdSweep": threshold_sweep_test,
+            "aucInterval": auc_interval,
+            "brierSkill": skill,
+        },
         "gates": gates,
+        "statisticalGatesPassed": statistical_ok,
         "review": review,
         "decision": decision,
         "report": str(report_path),
