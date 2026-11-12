@@ -55,6 +55,12 @@ class RequestSizeLimit(BaseHTTPMiddleware):
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     started = time.monotonic()
+    interrupted = training.reconcile_interrupted_runs()
+    if interrupted:
+        logger.warning(
+            "%d training run(s) were interrupted by a restart and recorded as failed",
+            interrupted,
+        )
     model_service.load()
     status = model_service.status()
     if status.get("error"):

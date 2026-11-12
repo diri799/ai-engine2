@@ -19,20 +19,20 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import threading
-import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Mapping
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.api.analysis import require_service_token
 from app.config import get_settings
-from training import build_independent_dataset, train_independent
+from training import build_dataset, build_independent_dataset, train, train_independent
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -45,6 +45,11 @@ MAX_TOTAL_CANDLES = 30000
 MAX_RETAINED_JOBS = 25
 
 TERMINAL = {"COMPLETED", "FAILED"}
+
+INTERRUPTED_ERROR = (
+    "The AI engine restarted while this run was in progress, so it did not finish. "
+    "Start the run again."
+)
 
 JobStatus = Literal["QUEUED", "BUILDING", "TRAINING", "COMPLETED", "FAILED"]
 
@@ -62,13 +67,16 @@ class CandleSeries(BaseModel):
 
 
 class TrainingRunRequest(BaseModel):
-    runId: str = Field(min_length=8, max_length=64)
-    family: Literal["independent"] = "independent"
+    # The run id becomes a file name and an artifact directory, so it must be a
+    # plain token; the backend always sends a UUID.
+    runId: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+    family: Literal["independent", "technique"] = "independent"
     series: list[CandleSeries] = Field(min_length=1, max_length=MAX_SERIES)
     timeframes: list[str] = Field(default_factory=list)
     stride: int = Field(default=1, ge=1, le=20)
     maxBars: int = Field(default=0, ge=0, le=5000)
     warmup: int = Field(default=120, ge=60, le=500)
+    horizonBars: int = Field(default=12, ge=1, le=200)
     modelType: str = Field(default="gradient_boosting", max_length=32)
     seed: int = Field(default=42, ge=0, le=1_000_000)
 
@@ -110,19 +118,108 @@ class TrainingJob:
 _JOBS: dict[str, TrainingJob] = {}
 _ACTIVE: str | None = None
 _LOCK = threading.RLock()
+_LOADED_DIR: str | None = None
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _job_dir() -> Path:
+    return get_settings().artifact_dir / "training-runs"
+
+
+def _persist(job: TrainingJob) -> None:
+    """Write the run record through to disk so a restart cannot erase it."""
+    directory = _job_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = directory / f"{job.run_id}.json"
+    temporary = target.with_suffix(".json.tmp")
+    temporary.write_text(
+        json.dumps(job.as_dict(), indent=2, sort_keys=True), encoding="utf-8"
+    )
+    os.replace(temporary, target)
+
+
+def _from_record(payload: Mapping[str, Any]) -> TrainingJob | None:
+    try:
+        return TrainingJob(
+            run_id=str(payload["runId"]),
+            family=str(payload["family"]),
+            status=str(payload["status"]),
+            stage=str(payload.get("stage") or ""),
+            requested_at=str(payload.get("requestedAt") or ""),
+            started_at=payload.get("startedAt"),
+            completed_at=payload.get("completedAt"),
+            series_count=int(payload.get("seriesCount") or 0),
+            candle_count=int(payload.get("candleCount") or 0),
+            dataset_version=payload.get("datasetVersion"),
+            model_version=payload.get("modelVersion"),
+            error=payload.get("error"),
+            result=payload.get("result"),
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _prune() -> None:
+    while len(_JOBS) > MAX_RETAINED_JOBS:
+        finished = [run_id for run_id, job in _JOBS.items() if job.status in TERMINAL]
+        if not finished:
+            return
+        oldest = min(finished, key=lambda run_id: _JOBS[run_id].requested_at)
+        _JOBS.pop(oldest, None)
+        (_job_dir() / f"{oldest}.json").unlink(missing_ok=True)
+
+
+def reconcile_interrupted_runs() -> int:
+    """Load persisted runs, failing any that were active when the process stopped.
+
+    A background thread cannot survive a restart, so an unfinished record is
+    proof the run was cut short. It is recorded as failed with that reason —
+    never left looking active and never marked complete. Returns how many runs
+    were interrupted.
+    """
+    global _ACTIVE, _LOADED_DIR
+    directory = _job_dir()
+    interrupted = 0
+    with _LOCK:
+        _JOBS.clear()
+        _ACTIVE = None
+        if directory.is_dir():
+            for path in sorted(directory.glob("*.json")):
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                job = _from_record(payload)
+                if job is None:
+                    continue
+                if job.status not in TERMINAL:
+                    job.status = "FAILED"
+                    job.error = INTERRUPTED_ERROR
+                    job.stage = "Interrupted: " + INTERRUPTED_ERROR
+                    job.completed_at = _now()
+                    _persist(job)
+                    interrupted += 1
+                _JOBS[job.run_id] = job
+        _prune()
+        _LOADED_DIR = str(directory)
+    return interrupted
+
+
+def _ensure_loaded() -> None:
+    if _LOADED_DIR != str(_job_dir()):
+        reconcile_interrupted_runs()
 
 
 def _record(job: TrainingJob) -> None:
     with _LOCK:
         _JOBS[job.run_id] = job
-        if len(_JOBS) > MAX_RETAINED_JOBS:
-            finished = [
-                run_id
-                for run_id, item in _JOBS.items()
-                if item.status in TERMINAL and run_id != job.run_id
-            ]
-            for run_id in finished[: len(_JOBS) - MAX_RETAINED_JOBS]:
-                _JOBS.pop(run_id, None)
+        _persist(job)
+        _prune()
 
 
 def _set_active(run_id: str | None) -> None:
@@ -158,33 +255,56 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
     try:
         job.status = "BUILDING"
         job.stage = "Building a labelled dataset from the supplied candles"
-        job.started_at = datetime.now(timezone.utc).isoformat()
+        job.started_at = _now()
+        _persist(job)
         candle_count = _write_exports(request, exports_dir)
         job.candle_count = candle_count
 
-        dataset_path = build_independent_dataset.build(
-            exports_dir=exports_dir,
-            output_dir=settings.artifact_dir / "datasets",
-            timeframes=list(request.timeframes),
-            pairs=None,
-            stride=request.stride,
-            max_bars=request.maxBars,
-            warmup=request.warmup,
-        )
+        if request.family == "independent":
+            dataset_path = build_independent_dataset.build(
+                exports_dir=exports_dir,
+                output_dir=settings.artifact_dir / "datasets",
+                timeframes=list(request.timeframes),
+                pairs=None,
+                stride=request.stride,
+                max_bars=request.maxBars,
+                warmup=request.warmup,
+            )
+        else:
+            dataset_path = build_dataset.build(
+                exports_dir=exports_dir,
+                output_dir=settings.artifact_dir / "datasets",
+                timeframes=list(request.timeframes),
+                pairs=None,
+                horizon=request.horizonBars,
+                stride=request.stride,
+                max_bars=request.maxBars,
+                warmup=request.warmup,
+            )
         job.dataset_version = (
             dataset_path.name[: -len(".csv.gz")]
             if dataset_path.name.endswith(".csv.gz")
             else dataset_path.stem
         )
         job.result = {"datasetVersion": job.dataset_version}
+        _persist(job)
 
         job.status = "TRAINING"
         job.stage = "Training and evaluating a candidate"
-        training = train_independent.run(
-            dataset_path,
-            model_type=request.modelType,
-            seed=request.seed,
-        )
+        _persist(job)
+        if request.family == "independent":
+            training = train_independent.run(
+                dataset_path,
+                model_type=request.modelType,
+                seed=request.seed,
+            )
+        else:
+            training = train.run(
+                dataset_path,
+                model_type=request.modelType,
+                horizon=request.horizonBars,
+                seed=request.seed,
+            )
         job.model_version = str(training.get("version")) if training.get("version") else None
         job.result = {
             "datasetVersion": job.dataset_version,
@@ -201,6 +321,7 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
             if job.model_version
             else "Training finished without registering a model"
         )
+        _persist(job)
         logger.info(
             "training run %s completed (dataset=%s model=%s)",
             job.run_id,
@@ -218,9 +339,13 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
         job.stage = "Failed"
         logger.exception("training run %s failed", job.run_id)
     finally:
-        job.completed_at = datetime.now(timezone.utc).isoformat()
+        job.completed_at = _now()
         shutil.rmtree(exports_dir, ignore_errors=True)
         _set_active(None)
+        try:
+            _persist(job)
+        except OSError as error:
+            logger.warning("could not persist training run %s: %s", job.run_id, error)
 
 
 @router.post(
@@ -230,11 +355,6 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
     status_code=202,
 )
 def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
-    if request.family != "independent":
-        raise HTTPException(
-            status_code=400,
-            detail="Only the independent family can be trained through this endpoint",
-        )
     total = sum(len(series.candles) for series in request.series)
     if total == 0:
         raise HTTPException(status_code=400, detail="No candles were supplied for training")
@@ -243,6 +363,7 @@ def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
             status_code=413,
             detail=f"{total} candles exceed the {MAX_TOTAL_CANDLES}-candle limit for one run",
         )
+    _ensure_loaded()
     with _LOCK:
         existing = _JOBS.get(request.runId)
     if existing is not None:
@@ -266,7 +387,7 @@ def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
     _record(job)
     _set_active(request.runId)
 
-    exports_dir = get_settings().artifact_dir / "exports" / f"training-{request.runId or uuid.uuid4()}"
+    exports_dir = get_settings().artifact_dir / "exports" / f"training-{request.runId}"
     worker = threading.Thread(
         target=_execute,
         args=(job, request, exports_dir),
@@ -283,6 +404,7 @@ def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
     tags=["training"],
 )
 def training_run(run_id: str) -> dict[str, Any]:
+    _ensure_loaded()
     with _LOCK:
         job = _JOBS.get(run_id)
     if job is None:
@@ -296,6 +418,7 @@ def training_run(run_id: str) -> dict[str, Any]:
     tags=["training"],
 )
 def list_training_runs() -> dict[str, Any]:
+    _ensure_loaded()
     with _LOCK:
         jobs = [job.as_dict() for job in _JOBS.values()]
     jobs.sort(key=lambda item: str(item.get("requestedAt")), reverse=True)

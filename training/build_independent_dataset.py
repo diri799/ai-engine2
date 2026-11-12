@@ -55,7 +55,8 @@ from app.models import registry
 from training.common import (
     HTF_FOR,
     dataset_checksum,
-    load_exports,
+    describe_partitions,
+    load_exports_with_skips,
     timeframe_minutes,
 )
 
@@ -111,11 +112,31 @@ def build(
     warmup: int,
 ) -> Path:
     if warmup < MIN_BARS:
+        registry.record_failed_dataset(
+            {
+                "modelFamily": "independent",
+                "featureSchemaVersion": FEATURE_SCHEMA,
+                "reason": f"warmup must be at least {MIN_BARS} bars",
+                "warmupBars": warmup,
+                "exportsDir": str(exports_dir),
+            }
+        )
         raise SystemExit(
             f"warmup must be at least {MIN_BARS} bars so independent features are ready."
         )
-    exports = load_exports(exports_dir)
+    exports, skipped_exports = load_exports_with_skips(exports_dir)
     if not exports:
+        registry.record_failed_dataset(
+            {
+                "modelFamily": "independent",
+                "featureSchemaVersion": FEATURE_SCHEMA,
+                "reason": f"No candle exports found in {exports_dir}",
+                "exportsDir": str(exports_dir),
+                "requestedTimeframes": list(timeframes),
+                "requestedPairs": list(pairs) if pairs else None,
+                "skippedExports": skipped_exports,
+            }
+        )
         raise SystemExit(
             f"No candle exports found in {exports_dir}. Run `npm run export:candles -w backend` first."
         )
@@ -166,6 +187,8 @@ def build(
                 "completeness": export.completeness,
                 "targetBars": export.target_bars,
                 "warnings": export.warnings or [],
+                "sourceFile": export.source_file,
+                "sourceChecksum": export.source_checksum,
             }
         )
 
@@ -284,6 +307,25 @@ def build(
             rows.append(row)
 
     if not rows:
+        registry.record_failed_dataset(
+            {
+                "modelFamily": "independent",
+                "featureSchemaVersion": FEATURE_SCHEMA,
+                "reason": "No labelled independent samples were produced",
+                "exportsDir": str(exports_dir),
+                "requestedTimeframes": list(timeframes),
+                "requestedPairs": list(pairs) if pairs else None,
+                "usableExports": len(exports),
+                "skippedExports": skipped_exports,
+                "skippedSeries": skipped_frames,
+                "barsConsidered": bars_considered,
+                "actionableDecisions": actionable,
+                "declinedNoTrade": declined,
+                "unresolvedLabels": unresolved,
+                "excludedForUnmeasuredFeatures": excluded_for_features,
+                "noTradeReasons": dict(veto_counts.most_common(12)),
+            }
+        )
         raise SystemExit(
             "No labelled independent samples were produced; the series may be too short, "
             "too choppy, or the warmup may be too large."
@@ -294,8 +336,12 @@ def build(
     version = f"dsi-{stamp}"
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / f"{version}.csv.gz"
-    with gzip.open(path, "wt", encoding="utf-8", newline="") as handle:
-        dataset.to_csv(handle, index=False)
+    # mtime=0 and no embedded filename keep identical datasets byte-identical,
+    # so a recorded checksum can be reproduced from the same inputs.
+    with path.open("wb") as raw, gzip.GzipFile(
+        fileobj=raw, mode="wb", mtime=0, filename=""
+    ) as handle:
+        handle.write(dataset.to_csv(index=False).encode("utf-8"))
 
     label_counts = {
         str(key): int(value) for key, value in dataset["label"].value_counts().items()
@@ -309,10 +355,12 @@ def build(
             "unresolved_label": unresolved - ambiguous,
             "unmeasured_features": excluded_for_features,
             "skipped_series": len(skipped_frames),
+            "skipped_exports": len(skipped_exports),
         },
         "featureExclusions": dict(feature_exclusions.most_common()),
         "noTradeReasons": dict(veto_counts.most_common(12)),
         "series": skipped_frames,
+        "skippedExports": skipped_exports,
     }
     settings = get_settings()
     quality = assess_dataset_quality(
@@ -379,6 +427,7 @@ def build(
         },
         "outcomeCounts": dict(outcome_counts),
         "exclusions": exclusions,
+        "partitions": describe_partitions(dataset, 0),
         "qualityChecks": quality,
         "composition": _composition(dataset),
         "sourceSeries": source_series,
@@ -407,6 +456,7 @@ def build(
             "createdAt": meta["createdAt"],
             "qualityChecks": quality,
             "exclusions": exclusions,
+            "partitions": meta["partitions"],
             "validatedAt": quality["validatedAt"],
         }
     )

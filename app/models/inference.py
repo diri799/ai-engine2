@@ -109,46 +109,42 @@ class ModelService:
     def error(self) -> str | None:
         return self._error
 
+    def _load_version(self, version: str) -> tuple[ActiveModel | None, str | None]:
+        settings = get_settings()
+        entry = registry.find_model(version)
+        if entry is None:
+            return None, f"active model {version} is not registered"
+        artifact_path = Path(str(entry.get("artifactPath", "")))
+        if not artifact_path.is_absolute():
+            artifact_path = settings.artifact_dir / artifact_path
+        if not artifact_path.is_file():
+            return None, f"artifact for model {version} not found at {artifact_path}"
+        try:
+            artifact = joblib.load(artifact_path)
+        except Exception as exc:  # noqa: BLE001 - artifact format is untrusted input
+            logger.exception("could not load model %s: %s", version, exc)
+            return None, f"could not load model {version}: {exc}"
+        active = ActiveModel(version, artifact)
+        ok, reason = active.is_compatible()
+        if not ok:
+            return None, f"model {version} rejected: {reason}"
+        return active, None
+
     def load(self) -> ActiveModel | None:
         with self._lock:
-            settings = get_settings()
-            version = settings.active_model_version or registry.active_version()
             self._loaded = True
+            version = get_settings().active_model_version or registry.active_version()
             if not version:
                 self._active = None
                 self._error = None
                 return None
-            entry = registry.find_model(version)
-            if entry is None:
-                self._active = None
-                self._error = f"active model {version} is not registered"
-                logger.warning(self._error)
-                return None
-            artifact_path = Path(str(entry.get("artifactPath", "")))
-            if not artifact_path.is_absolute():
-                artifact_path = settings.artifact_dir / artifact_path
-            if not artifact_path.is_file():
-                self._active = None
-                self._error = f"artifact for model {version} not found at {artifact_path}"
-                logger.warning(self._error)
-                return None
-            try:
-                artifact = joblib.load(artifact_path)
-            except Exception as exc:  # noqa: BLE001 - artifact format is untrusted input
-                self._active = None
-                self._error = f"could not load model {version}: {exc}"
-                logger.exception(self._error)
-                return None
-            active = ActiveModel(version, artifact)
-            ok, reason = active.is_compatible()
-            if not ok:
-                self._active = None
-                self._error = f"model {version} rejected: {reason}"
-                logger.warning(self._error)
-                return None
+            active, error = self._load_version(version)
             self._active = active
-            self._error = None
-            logger.info("active model %s loaded (horizon %s bars)", version, active.horizon_bars)
+            self._error = error
+            if active is None:
+                logger.warning(error)
+            else:
+                logger.info("active model %s loaded (horizon %s bars)", version, active.horizon_bars)
             return active
 
     def reload(self) -> ActiveModel | None:
@@ -156,10 +152,23 @@ class ModelService:
 
     def activate(self, version: str | None) -> str | None:
         with self._lock:
+            # Validate and load the artifact before touching the registry: a
+            # model that cannot serve predictions must never become ACTIVE,
+            # even briefly.
+            if version is not None:
+                candidate, error = self._load_version(version)
+                if candidate is None:
+                    raise ValueError(f"Model {version} could not be activated: {error}")
             registry.set_active(version)
             self._loaded = True
-            self.load()
-            return self._active.version if self._active else None
+            if version is None:
+                self._active = None
+                self._error = None
+                return None
+            active, error = self._load_version(version)
+            self._active = active
+            self._error = error
+            return active.version if active else None
 
     def status(self) -> dict[str, Any]:
         if not self._loaded:

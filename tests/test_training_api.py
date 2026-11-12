@@ -24,9 +24,11 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     get_settings.cache_clear()
     training._JOBS.clear()
     training._set_active(None)
+    training._LOADED_DIR = None
     yield TestClient(app)
     training._JOBS.clear()
     training._set_active(None)
+    training._LOADED_DIR = None
     get_settings.cache_clear()
 
 
@@ -216,3 +218,153 @@ def test_a_second_run_is_refused_while_one_is_active(
         release.set()
 
     assert _wait(client, "run-12345678")["status"] == "COMPLETED"
+
+
+def _fake_training(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_build(**kwargs):
+        dataset = Path(kwargs["output_dir"]) / "dsi-20261112000000.csv.gz"
+        dataset.parent.mkdir(parents=True, exist_ok=True)
+        dataset.write_bytes(b"fixture")
+        return dataset
+
+    monkeypatch.setattr(training.build_independent_dataset, "build", fake_build)
+    monkeypatch.setattr(
+        training.train_independent,
+        "run",
+        lambda path, **kwargs: {"version": "model-ind-1", "decision": "REJECT"},
+    )
+
+
+def _record_file(tmp_path: Path, run_id: str) -> Path:
+    return tmp_path / "artifacts" / "training-runs" / f"{run_id}.json"
+
+
+def test_a_completed_run_is_persisted_and_survives_a_restart(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _fake_training(monkeypatch)
+    client.post("/internal/v1/training/runs", json=_payload(), headers=HEADERS)
+    assert _wait(client, "run-12345678")["status"] == "COMPLETED"
+
+    stored = json.loads(_record_file(tmp_path, "run-12345678").read_text())
+    assert stored["status"] == "COMPLETED"
+    assert stored["modelVersion"] == "model-ind-1"
+    assert stored["completedAt"]
+
+    # Simulate a process restart: memory is empty, only the file remains.
+    training._JOBS.clear()
+    training._LOADED_DIR = None
+
+    body = client.get("/internal/v1/training/runs/run-12345678", headers=HEADERS).json()
+    assert body["status"] == "COMPLETED"
+    assert body["modelVersion"] == "model-ind-1"
+    listed = client.get("/internal/v1/training/runs", headers=HEADERS).json()["runs"]
+    assert [item["runId"] for item in listed] == ["run-12345678"]
+
+
+def test_a_run_interrupted_by_a_restart_is_recorded_as_failed(
+    client: TestClient, tmp_path: Path
+):
+    record = {
+        "runId": "run-interrupted1",
+        "family": "independent",
+        "status": "TRAINING",
+        "stage": "Training and evaluating a candidate",
+        "requestedAt": "2026-11-12T10:00:00+00:00",
+        "startedAt": "2026-11-12T10:00:01+00:00",
+        "completedAt": None,
+        "seriesCount": 1,
+        "candleCount": 400,
+        "datasetVersion": "dsi-20261112100000",
+        "modelVersion": None,
+        "error": None,
+        "result": {"datasetVersion": "dsi-20261112100000"},
+    }
+    path = _record_file(tmp_path, "run-interrupted1")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    training._LOADED_DIR = None
+
+    body = client.get("/internal/v1/training/runs/run-interrupted1", headers=HEADERS).json()
+
+    assert body["status"] == "FAILED"
+    assert "restarted" in body["error"]
+    assert body["completedAt"]
+    assert body["modelVersion"] is None
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored["status"] == "FAILED"
+    assert stored["error"] == training.INTERRUPTED_ERROR
+    assert stored["completedAt"]
+
+
+def test_startup_reconciliation_reports_interrupted_runs(
+    client: TestClient, tmp_path: Path
+):
+    record = {
+        "runId": "run-interrupted2",
+        "family": "independent",
+        "status": "BUILDING",
+        "stage": "Building a labelled dataset",
+        "requestedAt": "2026-11-12T10:00:00+00:00",
+        "seriesCount": 1,
+        "candleCount": 400,
+    }
+    path = _record_file(tmp_path, "run-interrupted2")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    training._LOADED_DIR = None
+    training._JOBS.clear()
+
+    assert training.reconcile_interrupted_runs() == 1
+    assert training.reconcile_interrupted_runs() == 0
+    assert json.loads(path.read_text())["status"] == "FAILED"
+
+
+def test_run_ids_cannot_escape_the_artifact_directory(client: TestClient):
+    payload = _payload(run_id="../../evil-run")
+    response = client.post("/internal/v1/training/runs", json=payload, headers=HEADERS)
+
+    assert response.status_code == 422
+
+
+def test_the_technique_family_uses_the_technique_pipeline(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    captured: dict[str, dict] = {}
+
+    def fake_build(**kwargs):
+        captured["build"] = kwargs
+        dataset = Path(kwargs["output_dir"]) / "ds-20261112000000.csv.gz"
+        dataset.parent.mkdir(parents=True, exist_ok=True)
+        dataset.write_bytes(b"fixture")
+        return dataset
+
+    def fake_run(path, **kwargs):
+        captured["run"] = {"path": path, **kwargs}
+        return {
+            "version": "model-20261112000000",
+            "gates": {"all": False},
+            "metrics": {"rocAuc": 0.5},
+            "splits": {"train": {"samples": 10}},
+        }
+
+    monkeypatch.setattr(training.build_dataset, "build", fake_build)
+    monkeypatch.setattr(training.train, "run", fake_run)
+
+    payload = _payload("run-tech-000001")
+    payload["family"] = "technique"
+    payload["warmup"] = 220
+    payload["horizonBars"] = 12
+    response = client.post("/internal/v1/training/runs", json=payload, headers=HEADERS)
+
+    assert response.status_code == 202
+    body = _wait(client, "run-tech-000001")
+    assert body["status"] == "COMPLETED"
+    assert body["family"] == "technique"
+    assert body["datasetVersion"] == "ds-20261112000000"
+    assert body["modelVersion"] == "model-20261112000000"
+    assert captured["build"]["horizon"] == 12
+    assert captured["run"]["horizon"] == 12
+    stored = json.loads(_record_file(tmp_path, "run-tech-000001").read_text())
+    assert stored["family"] == "technique"
+    assert stored["status"] == "COMPLETED"

@@ -30,14 +30,20 @@ from app.config import FEATURE_SCHEMA_VERSION, STRATEGY_VERSION, get_settings
 from app.data.schemas import StrategyConfig, Timeframe
 from app.evaluation.dataset_quality import assess_dataset_quality
 from app.evaluation.labels import label_candidate
-from app.features.feature_builder import FEATURE_NAMES, build_features
+from app.features.feature_builder import FEATURE_NAMES, build_features_with_quality
 from app.features.indicators import add_indicators, session_for
 from app.features.market_structure import analyse
 from app.models import registry
 from app.strategies.candidates import generate
 from app.strategies.regime import classify
 from app.strategies.scoring import score_candidate
-from training.common import dataset_checksum, htf_window, load_exports, timeframe_minutes
+from training.common import (
+    dataset_checksum,
+    describe_partitions,
+    htf_window,
+    load_exports_with_skips,
+    timeframe_minutes,
+)
 
 DEFAULT_STRATEGY = StrategyConfig(
     version=STRATEGY_VERSION,
@@ -73,8 +79,19 @@ def build(
     max_bars: int,
     warmup: int,
 ) -> Path:
-    exports = load_exports(exports_dir)
+    exports, skipped_exports = load_exports_with_skips(exports_dir)
     if not exports:
+        registry.record_failed_dataset(
+            {
+                "modelFamily": "technique",
+                "featureSchemaVersion": FEATURE_SCHEMA_VERSION,
+                "reason": f"No candle exports found in {exports_dir}",
+                "exportsDir": str(exports_dir),
+                "requestedTimeframes": list(timeframes),
+                "requestedPairs": list(pairs) if pairs else None,
+                "skippedExports": skipped_exports,
+            }
+        )
         raise SystemExit(f"No candle exports found in {exports_dir}. Run `npm run export:candles -w backend` first.")
 
     rows: list[dict[str, object]] = []
@@ -83,6 +100,8 @@ def build(
     scored = 0
     below_min_score = 0
     unresolved = 0
+    excluded_for_features = 0
+    feature_exclusions: Counter[str] = Counter()
     outcome_counts: Counter[str] = Counter()
     for (pair, timeframe), export in sorted(exports.items()):
         if timeframes and timeframe not in timeframes:
@@ -112,6 +131,8 @@ def build(
                 "completeness": export.completeness,
                 "targetBars": export.target_bars,
                 "warnings": export.warnings or [],
+                "sourceFile": export.source_file,
+                "sourceChecksum": export.source_checksum,
             }
         )
         horizon_minutes = horizon * timeframe_minutes(timeframe)
@@ -141,7 +162,18 @@ def build(
                 if label.label is None:
                     unresolved += 1
                     continue
-                features = build_features(enriched, structure, regime.label, candidate, as_of)
+                features, feature_quality = build_features_with_quality(
+                    enriched, structure, regime.label, candidate, as_of
+                )
+                fallback_inputs = feature_quality["fallbackInputs"]
+                if fallback_inputs:
+                    # A substituted input is not a measurement. Dropping the row
+                    # is the only honest option: zero-filling would teach the
+                    # model from numbers the market never produced.
+                    excluded_for_features += 1
+                    for name in fallback_inputs:
+                        feature_exclusions[f"fallback:{name}"] += 1
+                    continue
                 row: dict[str, object] = {
                     "pair": pair,
                     "timeframe": timeframe,
@@ -162,6 +194,23 @@ def build(
                 rows.append(row)
 
     if not rows:
+        registry.record_failed_dataset(
+            {
+                "modelFamily": "technique",
+                "featureSchemaVersion": FEATURE_SCHEMA_VERSION,
+                "reason": "No labelled samples were produced",
+                "exportsDir": str(exports_dir),
+                "requestedTimeframes": list(timeframes),
+                "requestedPairs": list(pairs) if pairs else None,
+                "usableExports": len(exports),
+                "skippedExports": skipped_exports,
+                "skippedSeries": skipped_frames,
+                "candidatesScored": scored,
+                "candidatesBelowMinScore": below_min_score,
+                "candidatesUnresolved": unresolved,
+                "excludedForUnmeasuredFeatures": excluded_for_features,
+            }
+        )
         raise SystemExit("No labelled samples were produced; check the export size and warmup settings.")
 
     dataset = pd.DataFrame(rows)
@@ -170,8 +219,12 @@ def build(
     version = f"ds-{stamp}"
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / f"{version}.csv.gz"
-    with gzip.open(path, "wt", encoding="utf-8", newline="") as handle:
-        dataset.to_csv(handle, index=False)
+    # mtime=0 and no embedded filename keep identical datasets byte-identical,
+    # so a recorded checksum can be reproduced from the same inputs.
+    with path.open("wb") as raw, gzip.GzipFile(
+        fileobj=raw, mode="wb", mtime=0, filename=""
+    ) as handle:
+        handle.write(dataset.to_csv(index=False).encode("utf-8"))
 
     label_counts = {
         str(key): int(value) for key, value in dataset["label"].value_counts().items()
@@ -181,11 +234,15 @@ def build(
         "total": below_min_score + unresolved,
         "byReason": {
             "skipped_series": len(skipped_frames),
+            "skipped_exports": len(skipped_exports),
             "below_min_score": below_min_score,
             "ambiguous_label": ambiguous,
             "unresolved_label": unresolved - ambiguous,
+            "fallback_feature": excluded_for_features,
+            "fallbackByInput": dict(feature_exclusions.most_common()),
         },
         "series": skipped_frames,
+        "skippedExports": skipped_exports,
     }
     settings = get_settings()
     quality = assess_dataset_quality(
@@ -236,6 +293,7 @@ def build(
         },
         "outcomeCounts": dict(outcome_counts),
         "exclusions": exclusions,
+        "partitions": describe_partitions(dataset, horizon),
         "qualityChecks": quality,
         "composition": _composition(dataset),
         "sourceSeries": source_series,
@@ -263,6 +321,7 @@ def build(
             "createdAt": meta["createdAt"],
             "qualityChecks": quality,
             "exclusions": exclusions,
+            "partitions": meta["partitions"],
             "validatedAt": quality["validatedAt"],
         }
     )

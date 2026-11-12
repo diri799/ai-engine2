@@ -43,7 +43,13 @@ def datasets_dir() -> Path:
 
 
 def _empty() -> dict[str, Any]:
-    return {"activeVersion": None, "models": [], "datasets": [], "history": []}
+    return {
+        "activeVersion": None,
+        "models": [],
+        "datasets": [],
+        "datasetFailures": [],
+        "history": [],
+    }
 
 
 def load() -> dict[str, Any]:
@@ -59,11 +65,14 @@ def load() -> dict[str, Any]:
     data.setdefault("activeVersion", None)
     data.setdefault("models", [])
     data.setdefault("datasets", [])
+    data.setdefault("datasetFailures", [])
     data.setdefault("history", [])
     if not isinstance(data["models"], list):
         data["models"] = []
     if not isinstance(data["datasets"], list):
         data["datasets"] = []
+    if not isinstance(data["datasetFailures"], list):
+        data["datasetFailures"] = []
     if not isinstance(data["history"], list):
         data["history"] = []
     return data
@@ -112,8 +121,44 @@ def upsert_dataset(entry: dict[str, Any]) -> dict[str, Any]:
         return registry
 
 
+def record_failed_dataset(entry: dict[str, Any]) -> dict[str, Any]:
+    """Append a failed dataset build so aborts are visible instead of silent."""
+    with _LOCK:
+        registry = load()
+        record = {"id": uuid.uuid4().hex, "recordedAt": utc_now(), **entry}
+        registry["datasetFailures"] = (registry["datasetFailures"] + [record])[-50:]
+        save(registry)
+        return registry
+
+
 def find_model(version: str) -> dict[str, Any] | None:
     return next((model for model in load()["models"] if model.get("version") == version), None)
+
+
+#: Gates every candidate is evaluated against before it may serve probabilities.
+#: A gate that was never recorded counts as a failure: a metric set produced by
+#: an older, weaker evaluation cannot silently qualify a model.
+REQUIRED_GATES: tuple[str, ...] = (
+    "enoughSamples",
+    "auc",
+    "aucConfidence",
+    "brier",
+    "brierSkill",
+    "calibration",
+    "selectivePrecision",
+    "beatsBaseline",
+    "walkForward",
+    "walkForwardStability",
+    "sliceIntegrity",
+    "activationSupported",
+)
+
+
+def required_gates(model: dict[str, Any]) -> tuple[str, ...]:
+    """Gate names a model of this family must record as passed."""
+    if model.get("modelFamily") == "independent":
+        return REQUIRED_GATES
+    return (*REQUIRED_GATES, "beatsActive")
 
 
 def promotion_blockers(model: dict[str, Any]) -> list[str]:
@@ -121,9 +166,75 @@ def promotion_blockers(model: dict[str, Any]) -> list[str]:
     gates = model.get("promotionGates")
     if not isinstance(gates, dict) or "all" not in gates:
         return ["no promotion evaluation recorded"]
-    return sorted(
+    missing = [name for name in required_gates(model) if name not in gates]
+    failed = [
         name for name, passed in gates.items() if name != "all" and passed is not True
+    ]
+    return sorted(set(missing) | set(failed))
+
+
+def _assessment(registry: dict[str, Any], version: str) -> dict[str, Any]:
+    entry = next(
+        (model for model in registry["models"] if model.get("version") == version),
+        None,
     )
+    if entry is None:
+        return {
+            "eligible": False,
+            "candidateVersion": version,
+            "modelFamily": None,
+            "gateVector": list(REQUIRED_GATES),
+            "gateResults": {},
+            "failureReasons": [f"unknown model version {version}"],
+            "schemaCompatibility": {
+                "model": None,
+                "engine": FEATURE_SCHEMA_VERSION,
+                "compatible": False,
+            },
+        }
+    gates = entry.get("promotionGates")
+    gate_results = (
+        {name: value for name, value in gates.items() if name != "all"}
+        if isinstance(gates, dict)
+        else {}
+    )
+    family = entry.get("modelFamily") or "technique"
+    model_schema = entry.get("featureSchemaVersion")
+    schema_ok = model_schema == FEATURE_SCHEMA_VERSION
+    reasons: list[str] = []
+    if family == "independent":
+        reasons.append(
+            f"Model {version} belongs to the independent family and cannot be "
+            "activated until the independent inference path is wired and reviewed"
+        )
+    if not schema_ok:
+        reasons.append(
+            f"Model {version} uses feature schema {model_schema!r}, but the engine "
+            f"serves {FEATURE_SCHEMA_VERSION!r}"
+        )
+    blockers = promotion_blockers(entry)
+    if blockers:
+        reasons.append(
+            f"Model {version} did not pass promotion gates: {', '.join(blockers)}"
+        )
+    return {
+        "eligible": not reasons,
+        "candidateVersion": version,
+        "modelFamily": family,
+        "gateVector": list(required_gates(entry)),
+        "gateResults": gate_results,
+        "failureReasons": reasons,
+        "schemaCompatibility": {
+            "model": model_schema,
+            "engine": FEATURE_SCHEMA_VERSION,
+            "compatible": schema_ok,
+        },
+    }
+
+
+def activation_assessment(version: str) -> dict[str, Any]:
+    """Evaluate a promotion request without changing the active model."""
+    return _assessment(load(), version)
 
 
 def active_version() -> str | None:
@@ -144,28 +255,11 @@ def set_active(version: str | None, *, reason: str | None = None) -> dict[str, A
         registry = load()
         previous = registry.get("activeVersion")
         if version is not None:
-            entry = next(
-                (model for model in registry["models"] if model.get("version") == version),
-                None,
-            )
-            if entry is None:
+            if not any(model.get("version") == version for model in registry["models"]):
                 raise KeyError(f"Unknown model version {version}")
-            if entry.get("modelFamily") == "independent":
-                raise ValueError(
-                    f"Model {version} belongs to the independent family and cannot be "
-                    "activated until the independent inference path is wired and reviewed"
-                )
-            if entry.get("featureSchemaVersion") != FEATURE_SCHEMA_VERSION:
-                raise ValueError(
-                    f"Model {version} uses feature schema "
-                    f"{entry.get('featureSchemaVersion')!r}, but the engine serves "
-                    f"{FEATURE_SCHEMA_VERSION!r}"
-                )
-            blockers = promotion_blockers(entry)
-            if blockers:
-                raise ValueError(
-                    f"Model {version} did not pass promotion gates: {', '.join(blockers)}"
-                )
+            assessment = _assessment(registry, version)
+            if not assessment["eligible"]:
+                raise ValueError("; ".join(assessment["failureReasons"]))
         event = {
             "id": uuid.uuid4().hex,
             "action": "PROMOTE" if version is not None else "DEACTIVATE",
@@ -191,6 +285,7 @@ def snapshot() -> dict[str, Any]:
         "activeVersion": active_version(),
         "models": registry["models"],
         "datasets": registry["datasets"],
+        "datasetFailures": registry["datasetFailures"],
     }
 
 

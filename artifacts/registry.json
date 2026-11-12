@@ -24,8 +24,213 @@
       "version": "ds-20261029142736",
       "windowEnd": "2026-10-27T13:00:00+00:00",
       "windowStart": "2024-12-13T00:00:00+00:00"
+    },
+    {
+      "checksum": "1d250f46ffd5599c9a402b9ad7e17b08285cc9d80156be28d34ee998836923c7",
+      "createdAt": "2026-11-12T19:06:48.015676+00:00",
+      "decisiveCount": 72,
+      "exclusions": {
+        "byReason": {
+          "ambiguous_label": 0,
+          "below_min_score": 0,
+          "fallbackByInput": {},
+          "fallback_feature": 0,
+          "skipped_exports": 0,
+          "skipped_series": 0,
+          "unresolved_label": 0
+        },
+        "series": [],
+        "skippedExports": [],
+        "total": 0
+      },
+      "featureSchemaVersion": "features-v1",
+      "labelCounts": {
+        "0": 54,
+        "1": 18
+      },
+      "labelDefinition": "1 = first target reached before stop within horizon bars after entry; 0 = stop first, or neither barrier within the horizon; ambiguous same-bar barrier touches are excluded. Limit entries fill at the near zone edge; market entries at the signal close. No costs modelled.",
+      "modelFamily": "technique",
+      "pairCount": 1,
+      "pairs": [
+        "EUR/USD"
+      ],
+      "partitions": {
+        "boundaries": {
+          "trainEnd": "2026-01-29T08:00:00+00:00",
+          "validationEnd": "2026-01-31T00:00:00+00:00"
+        },
+        "embargo": {
+          "droppedTrainSamples": 2,
+          "note": "Training samples whose label resolves at or after the next boundary are excluded.",
+          "scheme": "timestamp"
+        },
+        "method": {
+          "embargo": "timestamp: training labels that resolve at or after the next boundary are dropped",
+          "scheme": "chronological",
+          "trainFraction": 0.65,
+          "validationFraction": 0.15
+        },
+        "note": "The trainer recomputes this split from the same rule and re-applies the embargo.",
+        "status": "planned",
+        "test": {
+          "end": "2026-02-02T12:00:00+00:00",
+          "samples": 16,
+          "start": "2026-01-31T00:00:00+00:00"
+        },
+        "train": {
+          "end": "2026-01-28T20:00:00+00:00",
+          "samples": 44,
+          "start": "2026-01-21T16:00:00+00:00"
+        },
+        "validation": {
+          "end": "2026-01-30T12:00:00+00:00",
+          "samples": 8,
+          "start": "2026-01-29T08:00:00+00:00"
+        }
+      },
+      "path": "/var/folders/ty/g1b16xz51vlcz_33kc74xd7m0000gn/T/tmpt6o72olu/datasets/ds-20261112190647.csv.gz",
+      "qualityChecks": {
+        "blockers": [],
+        "checks": [
+          {
+            "detail": "72 labelled samples are present.",
+            "key": "samples",
+            "label": "At least 60 labelled samples",
+            "passed": true
+          },
+          {
+            "detail": "Dataset schema 'features-v1'; engine serves 'features-v1'.",
+            "key": "feature_schema",
+            "label": "Dataset feature schema matches the served engine",
+            "passed": true
+          },
+          {
+            "detail": "All 36 contract features are present.",
+            "key": "feature_columns",
+            "label": "Every contract feature is present",
+            "passed": true
+          },
+          {
+            "detail": "Every feature value is finite.",
+            "key": "feature_finite",
+            "label": "Features are finite (no NaN or infinity)",
+            "passed": true
+          },
+          {
+            "detail": "Constant features: htf_alignment, local_trend, regime_volatile, direction_buy, setup_bos, setup_choch, setup_sweep, setup_order_block, setup_fvg, entry_distance_atr, reward_risk, zone_fvg, zone_order_block, zone_structure_level, zone_sweep, sweep_confluence, session_sydney.",
+            "key": "feature_variation",
+            "label": "The feature vector is not entirely constant",
+            "passed": true
+          },
+          {
+            "detail": "Every core feature varies around zero as expected.",
+            "key": "core_features_measured",
+            "label": "Core price-derived features carry a non-zero signal",
+            "passed": true
+          },
+          {
+            "detail": "0 fully duplicated row(s) were found.",
+            "key": "duplicate_rows",
+            "label": "No duplicate observations",
+            "passed": true
+          },
+          {
+            "detail": "0 row(s) reuse a key (pair, timeframe, signalTime, setupType, direction, entryType).",
+            "key": "duplicate_keys",
+            "label": "No duplicate observation keys",
+            "passed": true
+          },
+          {
+            "detail": "Signal timestamps increase inside every pair/timeframe series.",
+            "key": "chronological",
+            "label": "Observations are chronological inside every series",
+            "passed": true
+          },
+          {
+            "detail": "Label classes present: ['0', '1'].",
+            "key": "label_classes",
+            "label": "Both label classes are present",
+            "passed": true
+          },
+          {
+            "detail": "72 labelled target/stop observations are present.",
+            "key": "decisive_count",
+            "label": "At least 60 decisive labels",
+            "passed": true
+          },
+          {
+            "detail": "Exclusion reasons: {'skipped_series': 0, 'skipped_exports': 0, 'below_min_score': 0, 'ambiguous_label': 0, 'unresolved_label': 0, 'fallback_feature': 0, 'fallbackByInput': {}}.",
+            "key": "exclusions_recorded",
+            "label": "Exclusions are recorded with reasons",
+            "passed": true
+          }
+        ],
+        "decisiveCount": 72,
+        "duplicateExamples": [],
+        "duplicateKeys": 0,
+        "duplicateRows": 0,
+        "exclusions": {
+          "byReason": {
+            "ambiguous_label": 0,
+            "below_min_score": 0,
+            "fallbackByInput": {},
+            "fallback_feature": 0,
+            "skipped_exports": 0,
+            "skipped_series": 0,
+            "unresolved_label": 0
+          },
+          "series": [],
+          "skippedExports": [],
+          "total": 0
+        },
+        "featureAudit": {
+          "allFinite": true,
+          "allZeroCoreFeatures": [],
+          "constantFeatures": [
+            "htf_alignment",
+            "local_trend",
+            "regime_volatile",
+            "direction_buy",
+            "setup_bos",
+            "setup_choch",
+            "setup_sweep",
+            "setup_order_block",
+            "setup_fvg",
+            "entry_distance_atr",
+            "reward_risk",
+            "zone_fvg",
+            "zone_order_block",
+            "zone_structure_level",
+            "zone_sweep",
+            "sweep_confluence",
+            "session_sydney"
+          ],
+          "infiniteCounts": {},
+          "nanCounts": {}
+        },
+        "featureSchemaVersion": "features-v1",
+        "labelCounts": {
+          "0": 54,
+          "1": 18
+        },
+        "minDecisive": 60,
+        "minSamples": 60,
+        "servedFeatureSchemaVersion": "features-v1",
+        "status": "PASS",
+        "validatedAt": "2026-11-12T19:06:48.014426+00:00"
+      },
+      "sampleCount": 72,
+      "strategyVersion": "smc-hybrid-1.0.0",
+      "timeframes": [
+        "1h"
+      ],
+      "validatedAt": "2026-11-12T19:06:48.014426+00:00",
+      "version": "ds-20261112190647",
+      "windowEnd": "2026-02-02T12:00:00+00:00",
+      "windowStart": "2026-01-21T16:00:00+00:00"
     }
   ],
+  "history": [],
   "models": [
     {
       "algorithm": "gradient_boosting",

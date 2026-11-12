@@ -1,0 +1,222 @@
+"""Promotion endpoint: every attempt is audited and refusals change nothing."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import joblib
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from sklearn.linear_model import LogisticRegression
+
+from app.config import FEATURE_SCHEMA_VERSION, get_settings
+from app.features.feature_builder import FEATURE_NAMES
+from app.main import app
+from app.models import promotion_audit, registry
+from app.models.calibration import fit_calibrator
+from app.models.inference import model_service
+
+HEADERS = {"x-service-token": "test-service-token"}
+
+
+@pytest.fixture
+def artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    target = tmp_path / "artifacts"
+    target.mkdir()
+    monkeypatch.setenv("ARTIFACT_DIR", str(target))
+    monkeypatch.setenv("SERVICE_TOKEN", "test-service-token")
+    get_settings.cache_clear()
+    model_service._active = None
+    model_service._error = None
+    model_service._loaded = False
+    yield target
+    model_service._active = None
+    model_service._error = None
+    model_service._loaded = False
+    get_settings.cache_clear()
+
+
+def _gates(**failures: bool) -> dict[str, bool]:
+    gates = {name: True for name in registry.required_gates({"modelFamily": "technique"})}
+    gates.update(failures)
+    gates["all"] = all(value for key, value in gates.items() if key != "all")
+    return gates
+
+
+def _artifact(artifacts: Path, version: str) -> str:
+    model = LogisticRegression().fit(
+        np.array([[0.0] * len(FEATURE_NAMES), [1.0] * len(FEATURE_NAMES)]),
+        np.array([0, 1]),
+    )
+    calibrator = fit_calibrator(
+        np.array([0, 1, 0, 1]), np.array([0.1, 0.9, 0.2, 0.8])
+    )
+    relative = f"models/{version}.joblib"
+    target = artifacts / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(
+        {
+            "model": model,
+            "calibrator": calibrator,
+            "feature_names": list(FEATURE_NAMES),
+            "feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "version": version,
+            "timeframes": ["1h"],
+            "timeframe_minutes": 60,
+            "horizon_bars": 12,
+            "trained_at": "2026-11-01T00:00:00+00:00",
+            "metrics": {"calibration": {"expectedCalibrationError": 0.05}},
+        },
+        target,
+    )
+    return relative
+
+
+def _entry(version: str, artifact_path: str, gates: dict[str, bool]) -> dict[str, object]:
+    return {
+        "version": version,
+        "algorithm": "logistic",
+        "featureSchemaVersion": FEATURE_SCHEMA_VERSION,
+        "artifactPath": artifact_path,
+        "trainedAt": "2026-11-01T00:00:00+00:00",
+        "metrics": {"rocAuc": 0.6},
+        "modelFamily": "technique",
+        "promotionGates": gates,
+    }
+
+
+def _write(artifacts: Path, entries: list[dict[str, object]]) -> None:
+    (artifacts / "registry.json").write_text(
+        json.dumps({"activeVersion": None, "models": entries, "datasets": []}),
+        encoding="utf-8",
+    )
+
+
+def test_a_gate_refusal_is_audited_and_leaves_the_active_model_unchanged(
+    artifacts: Path,
+) -> None:
+    _write(
+        artifacts,
+        [
+            _entry("approved", _artifact(artifacts, "approved"), _gates()),
+            _entry("failed", _artifact(artifacts, "failed"), _gates(auc=False)),
+        ],
+    )
+    client = TestClient(app)
+    first = client.post(
+        "/internal/models/approved/activate",
+        headers=HEADERS,
+        json={"operator": "admin-1", "reason": "initial promotion"},
+    )
+    assert first.status_code == 200
+    assert registry.active_version() == "approved"
+
+    refused = client.post(
+        "/internal/models/failed/activate",
+        headers=HEADERS,
+        json={"operator": "admin-2", "reason": "review"},
+    )
+    assert refused.status_code == 409
+    detail = refused.json()["detail"]
+    assert "auc" in detail["message"]
+    audit = detail["audit"]
+    assert audit["outcome"] == "REFUSED"
+    assert audit["candidateVersion"] == "failed"
+    assert audit["modelFamily"] == "technique"
+    assert "auc" in audit["gateVector"]
+    assert audit["gateResults"]["auc"] is False
+    assert audit["operator"] == "admin-2"
+    assert audit["reason"] == "review"
+    assert audit["schemaCompatibility"] == {
+        "model": FEATURE_SCHEMA_VERSION,
+        "engine": FEATURE_SCHEMA_VERSION,
+        "compatible": True,
+    }
+    assert audit["occurredAt"]
+    assert audit["auditResult"]["outcome"] == "REFUSED"
+
+    # The refusal is durably recorded by the engine and did not change the
+    # active model or append a promotion event.
+    assert promotion_audit.tail(1)[0]["id"] == audit["id"]
+    assert registry.active_version() == "approved"
+    assert [item["toVersion"] for item in registry.latest_history()] == ["approved"]
+
+
+def test_successful_activation_and_rollback_record_both_versions(artifacts: Path) -> None:
+    _write(
+        artifacts,
+        [
+            _entry("old", _artifact(artifacts, "old"), _gates()),
+            _entry("new", _artifact(artifacts, "new"), _gates()),
+        ],
+    )
+    client = TestClient(app)
+    assert client.post(
+        "/internal/models/old/activate",
+        headers=HEADERS,
+        json={"operator": "admin-1"},
+    ).status_code == 200
+
+    response = client.post(
+        "/internal/models/new/activate",
+        headers=HEADERS,
+        json={"operator": "admin-2", "reason": "scheduled review", "action": "ROLLBACK"},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["activeVersion"] == "new"
+    assert payload["event"]["fromVersion"] == "old"
+    assert payload["event"]["toVersion"] == "new"
+    assert payload["audit"]["outcome"] == "ACTIVATED"
+    assert payload["audit"]["auditResult"]["eventId"] == payload["event"]["id"]
+    assert registry.active_version() == "new"
+    assert [item["toVersion"] for item in registry.latest_history()] == ["new", "old"]
+
+
+def test_an_unloadable_artifact_is_refused_without_moving_the_active_model(
+    artifacts: Path,
+) -> None:
+    _write(
+        artifacts,
+        [
+            _entry("approved", _artifact(artifacts, "approved"), _gates()),
+            _entry("broken", "models/broken.joblib", _gates()),
+        ],
+    )
+    client = TestClient(app)
+    assert client.post(
+        "/internal/models/approved/activate",
+        headers=HEADERS,
+        json={"operator": "admin-1"},
+    ).status_code == 200
+
+    refused = client.post(
+        "/internal/models/broken/activate",
+        headers=HEADERS,
+        json={"operator": "admin-1"},
+    )
+    assert refused.status_code == 409
+    detail = refused.json()["detail"]
+    assert "artifact" in detail["message"]
+    assert detail["audit"]["failureReasons"] == [detail["message"]]
+    assert registry.active_version() == "approved"
+    assert [item["toVersion"] for item in registry.latest_history()] == ["approved"]
+
+
+def test_an_unknown_version_is_refused_and_audited(artifacts: Path) -> None:
+    _write(artifacts, [])
+    client = TestClient(app)
+
+    refused = client.post(
+        "/internal/models/missing/activate",
+        headers=HEADERS,
+        json={"operator": "admin-1"},
+    )
+    assert refused.status_code == 404
+    detail = refused.json()["detail"]
+    assert detail["audit"]["outcome"] == "REFUSED"
+    assert detail["audit"]["schemaCompatibility"]["compatible"] is False
+    assert registry.active_version() is None
+    assert registry.latest_history() == []

@@ -247,6 +247,21 @@ def test_build_samples_every_bar_from_independent_engines_only(
     }
     assert meta["exclusions"]["byReason"]["declined_no_trade"] > 0
     assert meta["outcomeCounts"]
+    assert meta["exclusions"]["skippedExports"] == []
+
+    assert meta["partitions"]["status"] == "planned"
+    partitions = meta["partitions"]
+    assert (
+        partitions["train"]["samples"]
+        + partitions["validation"]["samples"]
+        + partitions["test"]["samples"]
+        <= len(dataset)
+    )
+    assert partitions["boundaries"]["trainEnd"] < partitions["boundaries"]["validationEnd"]
+
+    for series in meta["sourceSeries"]:
+        assert series["sourceFile"].startswith("candles-")
+        assert len(series["sourceChecksum"]) == 64
 
     registry = json.loads((artifact_dir / "registry.json").read_text(encoding="utf-8"))
     assert registry["activeVersion"] is None
@@ -256,6 +271,7 @@ def test_build_samples_every_bar_from_independent_engines_only(
     assert registered["qualityChecks"]["status"] == meta["qualityChecks"]["status"]
     assert registered["pairs"] == meta["pairs"]
     assert registered["timeframes"] == meta["timeframes"]
+    assert registered["partitions"]["status"] == "planned"
 
 
 def test_build_requires_enough_warmup(tmp_path: Path, artifact_dir: Path) -> None:

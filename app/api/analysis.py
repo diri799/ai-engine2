@@ -9,17 +9,27 @@ from __future__ import annotations
 
 import hmac
 import logging
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
+from pydantic import BaseModel
 
 from app.config import FEATURE_SCHEMA_VERSION, get_settings
 from app.data.schemas import AnalysisRequest, AnalysisResponse, ModelRegistryResponse
 from app.data.validation import DataValidationError
 from app.features.feature_builder import FEATURE_NAMES as TECHNIQUE_FEATURE_NAMES
 from app.independent.features import feature_schema as independent_feature_schema
-from app.models import registry
+from app.models import promotion_audit, registry
 from app.models.inference import model_service
 from app.strategies.pipeline import run_analysis
+
+
+class ActivationRequest(BaseModel):
+    """Who asked for the promotion and why (recorded with the audit)."""
+
+    operator: str | None = None
+    reason: str | None = None
+    action: Literal["PROMOTE", "ROLLBACK"] = "PROMOTE"
 
 
 def technique_feature_schema() -> dict[str, object]:
@@ -98,18 +108,49 @@ def features_schema() -> dict[str, object]:
     dependencies=[Depends(require_service_token)],
     tags=["models"],
 )
-def activate_model(version: str) -> dict[str, object]:
+def activate_model(version: str, request: ActivationRequest | None = None) -> dict[str, object]:
+    payload = request or ActivationRequest()
+    assessment = registry.activation_assessment(version)
+
+    def record(
+        outcome: str,
+        message: str,
+        event: dict[str, object] | None = None,
+        failure_reasons: list[str] | None = None,
+    ) -> dict[str, object]:
+        return promotion_audit.record(
+            version=version,
+            assessment=assessment,
+            outcome=outcome,
+            message=message,
+            operator=payload.operator,
+            reason=payload.reason,
+            action=payload.action,
+            event=event,
+            failure_reasons=failure_reasons,
+        )
+
     if registry.find_model(version) is None:
-        raise HTTPException(status_code=404, detail=f"Unknown model version {version}")
+        message = f"Unknown model version {version}"
+        audit = record("REFUSED", message)
+        raise HTTPException(status_code=404, detail={"message": message, "audit": audit})
+    # Report the gate refusal before attempting to load the artifact: the gate
+    # vector is the reason the promotion is rejected, and registry.set_active
+    # enforces the same decision again inside its lock.
+    if not assessment["eligible"]:
+        message = "; ".join(assessment["failureReasons"])
+        audit = record("REFUSED", message)
+        raise HTTPException(status_code=409, detail={"message": message, "audit": audit})
     try:
         active = model_service.activate(version)
     except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+        message = str(exc)
+        audit = record("REFUSED", message, failure_reasons=[message])
+        raise HTTPException(status_code=409, detail={"message": message, "audit": audit}) from exc
     if active is None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Model {version} could not be activated: {model_service.error}",
-        )
+        message = f"Model {version} could not be activated: {model_service.error}"
+        audit = record("REFUSED", message)
+        raise HTTPException(status_code=409, detail={"message": message, "audit": audit})
     event = next(
         (
             item
@@ -118,4 +159,5 @@ def activate_model(version: str) -> dict[str, object]:
         ),
         None,
     )
-    return {"activeVersion": active, "event": event}
+    audit = record("ACTIVATED", f"Model {version} is active", event)
+    return {"activeVersion": active, "event": event, "audit": audit}

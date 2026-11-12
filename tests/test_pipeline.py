@@ -162,3 +162,28 @@ def test_pipeline_output_is_deterministic_with_the_engine_layer():
     first_payload.pop("timingsMs")
     second_payload.pop("timingsMs")
     assert first_payload == second_payload
+
+
+def test_no_active_model_keeps_rule_based_decisions_and_withholds_probability(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.strategies import pipeline
+
+    class NoModelService:
+        active = None
+
+        def load(self):
+            return None
+
+    monkeypatch.setattr(pipeline, "model_service", NoModelService())
+    response = run_analysis(AnalysisRequest(**_signal_request()))
+
+    # The decision still comes from the rule engines, but no machine-learning
+    # probability is attached because no validated model is active.
+    assert response.decision is not None
+    assert response.decision.action in {"BUY", "SELL", "NO_TRADE"}
+    assert response.signal is not None
+    assert response.signal.probability is None
+    assert any(
+        "no calibrated model is active" in warning for warning in response.signal.warnings
+    )

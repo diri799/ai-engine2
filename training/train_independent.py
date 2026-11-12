@@ -37,7 +37,7 @@ from app.evaluation.selective import (
     threshold_sweep,
 )
 from app.evaluation.walk_forward import evaluate as walk_forward_evaluate
-from training.common import dataset_checksum
+from training.common import EVALUATION_VERSION, dataset_checksum
 from training.independent_gates import (
     independent_promotion_gates,
     statistical_gates_passed,
@@ -121,6 +121,10 @@ def run(
         raise SystemExit(
             f"Dataset has missing feature values for {offenders}; rebuild it instead of "
             "substituting zeros at training time."
+        )
+    if not np.isfinite(feature_frame.to_numpy(dtype=float)).all():
+        raise SystemExit(
+            "Dataset has infinite feature values; rebuild it before training."
         )
     X = feature_frame.to_numpy(dtype=float)
     y = frame["label"].astype(int).to_numpy()
@@ -264,27 +268,49 @@ def run(
     }
     joblib.dump(artifact, artifact_path)
 
+    evaluated_at = datetime.now(timezone.utc).isoformat()
+    dataset_version = meta.get("version", dataset_path.stem)
+
+    def evaluation_metrics(payload: dict) -> dict[str, object]:
+        return {
+            **payload,
+            "evaluationVersion": EVALUATION_VERSION,
+            "evaluatedAt": evaluated_at,
+            "featureSchemaVersion": FEATURE_SCHEMA,
+            "datasetVersion": dataset_version,
+            "modelVersion": version,
+        }
+
     evaluations = [
         {
             "kind": "OUT_OF_SAMPLE",
             "windowStart": timestamps[int(test_idx[0])],
             "windowEnd": timestamps[int(test_idx[-1])],
             "sampleSize": int(test_idx.size),
-            "metrics": {
-                **flat_metrics(metrics),
-                "brierSkill": skill,
-                "selective": selective_test,
-                "aucLower": auc_interval.get("lower"),
-                "aucUpper": auc_interval.get("upper"),
-                "walkForwardStableFolds": stability.get("foldsAboveChance"),
-            },
+            "metrics": evaluation_metrics(
+                {
+                    **flat_metrics(metrics),
+                    "brierSkill": skill,
+                    # The registry response schema only admits primitive
+                    # evaluation metrics, so the selective record is flattened.
+                    "selectiveThreshold": selective_test.get("threshold"),
+                    "selectiveSelected": selective_test.get("selected"),
+                    "selectiveCoverage": selective_test.get("coverage"),
+                    "selectivePrecision": selective_test.get("precision"),
+                    "selectiveRecall": selective_test.get("recall"),
+                    "selectiveLift": selective_test.get("lift"),
+                    "aucLower": auc_interval.get("lower"),
+                    "aucUpper": auc_interval.get("upper"),
+                    "walkForwardStableFolds": stability.get("foldsAboveChance"),
+                }
+            ),
         },
         {
             "kind": "BASELINE",
             "windowStart": timestamps[int(test_idx[0])],
             "windowEnd": timestamps[int(test_idx[-1])],
             "sampleSize": int(test_idx.size),
-            "metrics": flat_metrics(baseline_metrics),
+            "metrics": evaluation_metrics(flat_metrics(baseline_metrics)),
         },
     ]
     for fold in walk_forward["folds"]:
@@ -294,7 +320,7 @@ def run(
                 "windowStart": fold.get("windowStart"),
                 "windowEnd": fold.get("windowEnd"),
                 "sampleSize": fold.get("testSamples", 0),
-                "metrics": flat_metrics(fold.get("metrics", {})),
+                "metrics": evaluation_metrics(flat_metrics(fold.get("metrics", {}))),
             }
         )
 
@@ -331,6 +357,8 @@ def run(
         "algorithmSelection": selection,
         "splits": split_meta,
         "evaluation": {
+            "evaluationVersion": EVALUATION_VERSION,
+            "evaluatedAt": evaluated_at,
             "decisionThreshold": decision_threshold,
             "thresholdSelection": threshold_selection,
             "selective": selective_test,
@@ -418,6 +446,8 @@ def run(
         "walkForward": walk_forward["aggregate"],
         "walkForwardStability": stability,
         "evaluation": {
+            "evaluationVersion": EVALUATION_VERSION,
+            "evaluatedAt": evaluated_at,
             "decisionThreshold": decision_threshold,
             "thresholdSelection": {
                 key: value for key, value in threshold_selection.items() if key != "sweep"

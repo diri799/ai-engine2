@@ -4,18 +4,21 @@ Promotion policy (documented and enforced in code):
 
     A candidate is promoted only when ALL of the following hold:
       * at least MIN_TEST_SAMPLES out-of-sample samples;
-      * out-of-sample ROC AUC >= 0.55 (calibrated probabilities);
-      * out-of-sample Brier score <= 0.25;
-      * expected calibration error <= 0.10;
+      * out-of-sample ROC AUC >= MIN_AUC (calibrated probabilities);
+      * bootstrap lower bound of the out-of-sample AUC >= 0.50;
+      * out-of-sample Brier score <= MAX_BRIER;
+      * positive Brier skill against the base rate;
+      * expected calibration error <= MAX_ECE;
+      * at least 30 threshold-selected trades with precision >= base rate + 0.02;
       * out-of-sample AUC is not worse than the logistic baseline (-0.01);
-      * out-of-sample AUC beats the currently active model by >= 0.01;
-      * walk-forward mean AUC >= 0.52.
+      * out-of-sample AUC beats the currently active model by >= MIN_IMPROVEMENT;
+      * walk-forward mean AUC >= MIN_WALK_FORWARD_AUC;
+      * at least three walk-forward folds, and at least three above chance;
+      * no sufficiently sampled pair or timeframe slice below 0.50 AUC;
+      * the artifact is compatible with the live inference path.
 
-    Additional review gates (also enforced before ``--promote`` activates a
-    model, because a passing AUC can coexist with a useless probability):
-      * calibrated Brier is better than the no-skill base-rate Brier;
-      * every tested pair/timeframe slice with >= SLICE_MIN_SAMPLES has AUC >= 0.55;
-      * every trained timeframe appears in the test window.
+    The gate vector is produced by ``training.independent_gates`` so both model
+    families are judged by the same definitions.
 
     Even when every gate passes, promotion is only applied with the explicit
     ``--promote`` flag. A completed training job alone never changes live
@@ -35,7 +38,6 @@ from __future__ import annotations
 
 import argparse
 import json
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -49,11 +51,25 @@ from sklearn.utils.class_weight import compute_sample_weight
 from app.config import FEATURE_SCHEMA_VERSION, get_settings
 from app.evaluation.dataset_quality import require_validated_dataset
 from app.evaluation.metrics import classification_metrics
+from app.evaluation.selective import (
+    brier_skill_score,
+    bootstrap_auc_interval,
+    fold_stability,
+    select_threshold,
+    selective_metrics,
+    threshold_sweep,
+)
 from app.evaluation.walk_forward import evaluate as walk_forward_evaluate
 from app.features.feature_builder import FEATURE_NAMES
 from app.models import registry
 from app.models.calibration import calibration_report, fit_calibrator
-from training.common import dataset_checksum
+from training.common import (
+    EVALUATION_VERSION,
+    dataset_checksum,
+    time_aware_split,
+    timeframe_horizon_minutes,
+)
+from training.independent_gates import independent_promotion_gates
 
 MIN_TEST_SAMPLES = 100
 MIN_AUC = 0.55
@@ -78,97 +94,6 @@ def latest_dataset(directory: Path) -> Path:
     if not candidates:
         raise SystemExit(f"No datasets in {directory}; run training.build_dataset first.")
     return candidates[-1]
-
-
-def timeframe_horizon_minutes(frame: pd.DataFrame, horizon_bars: int) -> pd.Series:
-    if "horizonMinutes" in frame.columns:
-        return frame["horizonMinutes"].astype(float).reset_index(drop=True)
-    if "timeframe" in frame.columns:
-        return frame["timeframe"].map(_minutes).astype(float) * horizon_bars
-    return pd.Series([float(horizon_bars * 60)] * len(frame))
-
-
-@dataclass
-class SplitMasks:
-    train: np.ndarray
-    validation: np.ndarray
-    test: np.ndarray
-    train_cut: int
-    validation_cut: int
-    signal_times: np.ndarray
-    label_ends: np.ndarray
-
-    def metadata(self, frame: pd.DataFrame) -> dict[str, object]:
-        times = frame["signalTime"].astype(str).tolist()
-
-        def window(index: np.ndarray) -> dict[str, object]:
-            if index.size == 0:
-                return {"samples": 0, "start": None, "end": None}
-            return {
-                "samples": int(index.size),
-                "start": times[int(index[0])],
-                "end": times[int(index[-1])],
-            }
-
-        embargoed = int(
-            np.count_nonzero(
-                (np.arange(len(frame)) < self.train_cut)
-                & (self.label_ends > self.signal_times[self.train_cut])
-            )
-        )
-        return {
-            "train": window(self.train),
-            "validation": window(self.validation),
-            "test": window(self.test),
-            "boundaries": {
-                "trainEnd": times[self.train_cut],
-                "validationEnd": times[self.validation_cut],
-            },
-            "embargo": {
-                "scheme": "timestamp",
-                "droppedTrainSamples": embargoed,
-                "note": "Training samples whose label resolves at or after the next boundary are excluded.",
-            },
-        }
-
-
-def time_aware_split(
-    frame: pd.DataFrame,
-    horizon_bars: int,
-    train_fraction: float = 0.65,
-    validation_fraction: float = 0.15,
-) -> SplitMasks:
-    n = len(frame)
-    if n < 30:
-        raise SystemExit(f"Dataset has {n} samples; at least 30 are needed to split chronologically.")
-    train_cut = max(1, int(n * train_fraction))
-    validation_cut = min(train_cut + max(1, int(n * validation_fraction)), n - 1)
-    if train_cut >= n - 1:
-        raise SystemExit("Dataset too small for a chronological train/validation/test split.")
-
-    times = pd.to_datetime(frame["signalTime"], utc=True)
-    minutes = timeframe_horizon_minutes(frame, horizon_bars)
-    label_ends = times + pd.to_timedelta(minutes, unit="m")
-    boundary_1 = times.iloc[train_cut]
-    boundary_2 = times.iloc[validation_cut]
-
-    train_mask = (times < boundary_1) & (label_ends <= boundary_1)
-    validation_mask = (times >= boundary_1) & (times < boundary_2) & (label_ends <= boundary_2)
-    test_mask = times >= boundary_2
-    splits = SplitMasks(
-        train=np.flatnonzero(train_mask.to_numpy()),
-        validation=np.flatnonzero(validation_mask.to_numpy()),
-        test=np.flatnonzero(test_mask.to_numpy()),
-        train_cut=train_cut,
-        validation_cut=validation_cut,
-        signal_times=times.astype("int64").to_numpy(),
-        label_ends=label_ends.astype("int64").to_numpy(),
-    )
-    if splits.validation.size == 0:
-        raise SystemExit("Validation split is empty after the horizon-aware embargo.")
-    if splits.test.size == 0:
-        raise SystemExit("Test split is empty; collect more recent data or reduce the horizon.")
-    return splits
 
 
 def make_estimator(kind: str, seed: int):
@@ -327,88 +252,121 @@ def decision_reason(gates_passed: bool, blockers: list[str]) -> str:
 
 
 def promotion_gates(
+    *,
     metrics: dict,
     calibration: dict,
     baseline: dict,
     walk_forward: dict,
-    active_auc: float | None,
+    selective: dict,
+    auc_interval: dict,
+    stability: dict,
+    diagnostics: dict,
     test_samples: int,
     min_samples: int,
-) -> dict[str, bool | str]:
+    active_auc: float | None,
+    activation_supported: bool,
+) -> dict[str, bool]:
+    """Section 12 gate vector for a technique candidate.
+
+    ``independent_promotion_gates`` is family-neutral: it reads a metric,
+    calibration, baseline, walk-forward, selective and slice record. The
+    technique family adds the incumbent comparison and ties activation
+    support to whether the artifact is servable by the live inference path.
+    """
+    gates = independent_promotion_gates(
+        metrics=metrics,
+        calibration=calibration,
+        baseline=baseline,
+        walk_forward=walk_forward,
+        selective=selective,
+        auc_interval=auc_interval,
+        stability=stability,
+        test_samples=test_samples,
+        min_samples=min_samples,
+        diagnostics=diagnostics,
+        activation_supported=activation_supported,
+        thresholds={
+            "minTestSamples": MIN_TEST_SAMPLES,
+            "minAuc": MIN_AUC,
+            "maxBrier": MAX_BRIER,
+            "maxEce": MAX_ECE,
+            "minWalkForwardAuc": MIN_WALK_FORWARD_AUC,
+            "baselineTolerance": MIN_IMPROVEMENT,
+        },
+    )
     auc = metrics.get("rocAuc")
-    brier = metrics.get("brier")
-    ece = calibration.get("expectedCalibrationError")
-    wf_auc = walk_forward.get("aggregate", {}).get("meanAuc")
-    baseline_auc = baseline.get("rocAuc")
-    gates: dict[str, bool | str] = {
-        "enoughSamples": test_samples >= max(min_samples, MIN_TEST_SAMPLES),
-        "auc": isinstance(auc, float) and auc >= MIN_AUC,
-        "brier": isinstance(brier, float) and brier <= MAX_BRIER,
-        "calibration": isinstance(ece, float) and ece <= MAX_ECE,
-        "beatsBaseline": isinstance(auc, float)
-        and isinstance(baseline_auc, float)
-        and auc >= baseline_auc - 0.01,
-        "beatsActive": isinstance(auc, float)
-        and (active_auc is None or auc >= active_auc + MIN_IMPROVEMENT),
-        "walkForward": isinstance(wf_auc, float) and wf_auc >= MIN_WALK_FORWARD_AUC,
-    }
-    gates["all"] = all(bool(value) for key, value in gates.items() if key != "all")
+    gates["beatsActive"] = isinstance(auc, float) and (
+        active_auc is None or auc >= active_auc + MIN_IMPROVEMENT
+    )
+    gates["all"] = all(value for key, value in gates.items() if key != "all")
     return gates
 
 
-def main() -> None:
-    settings = get_settings()
-    parser = argparse.ArgumentParser(description="Train and evaluate a candidate model")
-    parser.add_argument("--dataset", type=Path, default=None)
-    parser.add_argument("--model-type", choices=list(ALGORITHMS), default="gradient_boosting")
-    parser.add_argument(
-        "--select-on-validation",
-        action="store_true",
-        help="Fit every algorithm and choose the one with the best validation AUC (the test block is not used)",
-    )
-    parser.add_argument("--timeframe", nargs="*", default=None, help="Restrict training to these timeframes")
-    parser.add_argument("--horizon", type=int, default=settings.train_horizon_bars)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--promote", action="store_true", help="Activate the model if all promotion gates pass")
-    args = parser.parse_args()
+def run(
+    dataset_path: Path,
+    *,
+    model_type: str = "gradient_boosting",
+    select: bool = False,
+    timeframes_filter: list[str] | None = None,
+    horizon: int | None = None,
+    seed: int = 42,
+) -> dict[str, object]:
+    """Train, evaluate and register a technique candidate.
 
-    path = args.dataset or latest_dataset(settings.artifact_dir / "datasets")
+    Returns the same evidence the CLI prints; it never activates a model.
+    """
+    settings = get_settings()
+    horizon_bars = settings.train_horizon_bars if horizon is None else horizon
+    path = dataset_path
     frame, meta = load_dataset(path)
     require_validated_dataset(meta, expected_feature_schema=FEATURE_SCHEMA_VERSION, path=path)
-    if args.timeframe:
-        frame = frame.loc[frame["timeframe"].astype(str).isin(args.timeframe)].reset_index(drop=True)
+    if timeframes_filter:
+        frame = frame.loc[
+            frame["timeframe"].astype(str).isin(timeframes_filter)
+        ].reset_index(drop=True)
         if frame.empty:
-            raise SystemExit(f"No samples for timeframes {args.timeframe}.")
+            raise SystemExit(f"No samples for timeframes {timeframes_filter}.")
     missing = [name for name in FEATURE_NAMES if name not in frame.columns]
     if missing:
         raise SystemExit(f"Dataset is missing features {missing}; rebuild it with the current feature schema.")
     if len(frame) < settings.train_min_samples:
         raise SystemExit(f"Dataset has {len(frame)} samples, below the minimum {settings.train_min_samples}.")
 
-    X = frame[FEATURE_NAMES].fillna(0.0).to_numpy(dtype=float)
+    feature_frame = frame[FEATURE_NAMES].apply(pd.to_numeric, errors="coerce")
+    if bool(feature_frame.isna().any().any()):
+        offenders = sorted(feature_frame.columns[feature_frame.isna().any()].tolist())
+        raise SystemExit(
+            f"Dataset has missing feature values for {offenders}; rebuild it instead of "
+            "substituting zeros at training time."
+        )
+    if not np.isfinite(feature_frame.to_numpy(dtype=float)).all():
+        raise SystemExit(
+            "Dataset has infinite feature values; rebuild it before training."
+        )
+    X = feature_frame.to_numpy(dtype=float)
     y = frame["label"].astype(int).to_numpy()
     if len(np.unique(y)) < 2:
         raise SystemExit("Dataset contains a single class; a model cannot be trained or evaluated.")
     timestamps = frame["signalTime"].astype(str).tolist()
     timeframes = sorted(frame["timeframe"].unique().tolist()) if "timeframe" in frame else []
 
-    splits = time_aware_split(frame, horizon_bars=args.horizon)
+    splits = time_aware_split(frame, horizon_bars=horizon_bars)
     train_idx, validation_idx, test_idx = splits.train, splits.validation, splits.test
     X_train, y_train = X[train_idx], y[train_idx]
     X_val, y_val = X[validation_idx], y[validation_idx]
     X_test, y_test = X[test_idx], y[test_idx]
 
-    selection: dict[str, object] = {"selectedOn": "validation", "candidateAuc": {}, "selected": args.model_type}
-    if args.select_on_validation:
-        chosen, scores, estimator = select_on_validation(ALGORITHMS, X_train, y_train, X_val, y_val, args.seed)
+    selection: dict[str, object] = {"selectedOn": "validation", "candidateAuc": {}, "selected": model_type}
+    if select:
+        chosen, scores, estimator = select_on_validation(ALGORITHMS, X_train, y_train, X_val, y_val, seed)
         selection = {"selectedOn": "validation", "candidateAuc": scores, "selected": chosen}
         model_type = chosen
     else:
-        model_type = args.model_type
-        estimator = fit_estimator(model_type, args.seed, X_train, y_train)
+        estimator = fit_estimator(model_type, seed, X_train, y_train)
 
     raw_val = estimator.predict_proba(X_val)[:, 1]
     calibrator = fit_calibrator(y_val, raw_val)
+    calibrated_val = calibrator.predict(raw_val)
     raw_all = estimator.predict_proba(X)[:, 1]
     calibrated_all = calibrator.predict(raw_all)
     raw_test = raw_all[test_idx]
@@ -417,18 +375,28 @@ def main() -> None:
     metrics = classification_metrics(y_test, calibrated_test)
     calibration = calibration_report(y_test, calibrated_test)
 
-    baseline = make_estimator("logistic", args.seed).fit(X_train, y_train)
+    baseline = make_estimator("logistic", seed).fit(X_train, y_train)
     baseline_metrics = classification_metrics(y_test, baseline.predict_proba(X_test)[:, 1])
 
     walk_forward = walk_forward_evaluate(
         X,
         y,
-        model_factory=lambda: make_estimator(model_type, args.seed),
+        model_factory=lambda: make_estimator(model_type, seed),
         timestamps=timestamps,
         n_folds=4,
         signal_times=splits.signal_times,
         label_ends=splits.label_ends,
     )
+
+    # The decision threshold is chosen on validation data and applied once to
+    # the test window, so every selective metric below stays out of sample.
+    threshold_selection = select_threshold(y_val, calibrated_val)
+    decision_threshold = float(threshold_selection["threshold"])
+    selective_test = selective_metrics(y_test, calibrated_test, decision_threshold)
+    threshold_sweep_test = threshold_sweep(y_test, calibrated_test)
+    auc_interval = bootstrap_auc_interval(y_test, calibrated_test, seed=seed)
+    stability = fold_stability(walk_forward["folds"])
+    skill = brier_skill_score(metrics.get("brier"), metrics.get("baseRate"))
 
     active_version = registry.active_version()
     active_entry = registry.find_model(active_version) if active_version else None
@@ -436,16 +404,6 @@ def main() -> None:
     if active_entry:
         value = active_entry.get("metrics", {}).get("rocAuc")
         active_auc = float(value) if isinstance(value, (int, float)) else None
-
-    gates = promotion_gates(
-        metrics,
-        calibration,
-        baseline_metrics,
-        walk_forward,
-        active_auc,
-        int(test_idx.size),
-        settings.train_min_samples,
-    )
 
     version = f"model-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
     artifact_dir = settings.artifact_dir / "models"
@@ -458,6 +416,23 @@ def main() -> None:
         "byPair": slice_diagnostics(frame, y, raw_all, calibrated_all, test_idx, "pair"),
     }
     review = review_blockers(frame, test_idx, metrics, diagnostics, timeframes)
+    # A pooled multi-timeframe artifact cannot be served: the live path needs a
+    # single timeframe and a positive horizon, so activation support is false.
+    activation_supported = single_timeframe and horizon_bars > 0
+    gates = promotion_gates(
+        metrics=metrics,
+        calibration=calibration,
+        baseline=baseline_metrics,
+        walk_forward=walk_forward,
+        selective=selective_test,
+        auc_interval=auc_interval,
+        stability=stability,
+        diagnostics=diagnostics,
+        test_samples=int(test_idx.size),
+        min_samples=settings.train_min_samples,
+        active_auc=active_auc,
+        activation_supported=activation_supported,
+    )
     artifact_metrics = {
         **flat_metrics(metrics),
         "rawRocAuc": raw_metrics.get("rocAuc"),
@@ -468,10 +443,18 @@ def main() -> None:
         "trainSamples": int(train_idx.size),
         "validationSamples": int(validation_idx.size),
         "testSamples": int(test_idx.size),
-        "horizonBars": args.horizon,
+        "horizonBars": horizon_bars,
         "calibration": calibration,
         "baseline": flat_metrics(baseline_metrics),
         "walkForward": walk_forward.get("aggregate", {}),
+        "walkForwardStability": stability,
+        "aucInterval": auc_interval,
+        "brierSkill": skill,
+        "thresholdSelection": {
+            key: value for key, value in threshold_selection.items() if key != "sweep"
+        },
+        "selective": selective_test,
+        "thresholdSweep": threshold_sweep_test,
         "slices": diagnostics,
         "reviewBlockers": review["blockers"],
     }
@@ -482,7 +465,7 @@ def main() -> None:
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
         "version": version,
         "algorithm": model_type,
-        "horizon_bars": args.horizon,
+        "horizon_bars": horizon_bars,
         "timeframes": timeframes,
         # A pooled model has no single bar length, so its horizon in minutes is
         # not well defined; inference refuses mixed-timeframe artifacts.
@@ -497,20 +480,53 @@ def main() -> None:
     }
     joblib.dump(artifact, artifact_path)
 
+    # Provenance is attached to every stored evaluation, so the backend can tie
+    # a metric set to the candidate, dataset, feature schema and evaluation
+    # definition that produced it — not just to when it was synced.
+    evaluated_at = datetime.now(timezone.utc).isoformat()
+    dataset_version = meta.get("version", path.stem)
+
+    def evaluation_metrics(payload: dict) -> dict[str, object]:
+        return {
+            **payload,
+            "evaluationVersion": EVALUATION_VERSION,
+            "evaluatedAt": evaluated_at,
+            "featureSchemaVersion": FEATURE_SCHEMA_VERSION,
+            "datasetVersion": dataset_version,
+            "modelVersion": version,
+        }
+
     evaluations = [
         {
             "kind": "OUT_OF_SAMPLE",
             "windowStart": timestamps[int(test_idx[0])],
             "windowEnd": timestamps[int(test_idx[-1])],
             "sampleSize": int(test_idx.size),
-            "metrics": flat_metrics(metrics),
+            "metrics": evaluation_metrics(
+                {
+                    **flat_metrics(metrics),
+                    "brierSkill": skill,
+                    # Registry evaluation metrics must stay primitive: the
+                    # engine response schema rejects nested values, so the
+                    # selective record is flattened here.
+                    "selectiveThreshold": selective_test.get("threshold"),
+                    "selectiveSelected": selective_test.get("selected"),
+                    "selectiveCoverage": selective_test.get("coverage"),
+                    "selectivePrecision": selective_test.get("precision"),
+                    "selectiveRecall": selective_test.get("recall"),
+                    "selectiveLift": selective_test.get("lift"),
+                    "aucLower": auc_interval.get("lower"),
+                    "aucUpper": auc_interval.get("upper"),
+                    "walkForwardStableFolds": stability.get("foldsAboveChance"),
+                }
+            ),
         },
         {
             "kind": "BASELINE",
             "windowStart": timestamps[int(test_idx[0])],
             "windowEnd": timestamps[int(test_idx[-1])],
             "sampleSize": int(test_idx.size),
-            "metrics": flat_metrics(baseline_metrics),
+            "metrics": evaluation_metrics(flat_metrics(baseline_metrics)),
         },
     ]
     for fold in walk_forward["folds"]:
@@ -520,7 +536,7 @@ def main() -> None:
                 "windowStart": fold.get("windowStart"),
                 "windowEnd": fold.get("windowEnd"),
                 "sampleSize": fold.get("testSamples", 0),
-                "metrics": flat_metrics(fold.get("metrics", {})),
+                "metrics": evaluation_metrics(flat_metrics(fold.get("metrics", {}))),
             }
         )
 
@@ -536,7 +552,7 @@ def main() -> None:
             "pairs": sorted(frame["pair"].unique().tolist()) if "pair" in frame else [],
             "windowStart": timestamps[0],
             "windowEnd": timestamps[-1],
-            "horizonMinutes": sorted(timeframe_horizon_minutes(frame, args.horizon).unique().tolist()),
+            "horizonMinutes": sorted(timeframe_horizon_minutes(frame, horizon_bars).unique().tolist()),
             "labelCounts": {str(key): int(value) for key, value in frame["label"].value_counts().items()},
             "labelOverlapBars": (meta.get("sampling") or {}).get("labelOverlapBars"),
             "duplicateSignalTimes": int(len(frame) - frame["signalTime"].nunique()),
@@ -547,6 +563,17 @@ def main() -> None:
         "algorithm": model_type,
         "algorithmSelection": selection,
         "splits": split_meta,
+        "evaluation": {
+            "evaluationVersion": EVALUATION_VERSION,
+            "evaluatedAt": evaluated_at,
+            "decisionThreshold": decision_threshold,
+            "thresholdSelection": threshold_selection,
+            "selective": selective_test,
+            "thresholdSweep": threshold_sweep_test,
+            "aucInterval": auc_interval,
+            "brierSkill": skill,
+            "walkForwardStability": stability,
+        },
         "metrics": {
             "testRaw": flat_metrics(raw_metrics),
             "testCalibrated": flat_metrics(metrics),
@@ -579,11 +606,17 @@ def main() -> None:
         "trainSamples": int(train_idx.size),
         "validationSamples": int(validation_idx.size),
         "testSamples": int(test_idx.size),
-        "horizonBars": args.horizon,
+        "horizonBars": horizon_bars,
         "baselineAuc": baseline_metrics.get("rocAuc"),
         "walkForwardAuc": walk_forward.get("aggregate", {}).get("meanAuc"),
+        "walkForwardStableFolds": stability.get("foldsAboveChance"),
         "selectedAlgorithm": model_type,
         "noSkillBrier": review["noSkillBrier"],
+        "brierSkill": skill,
+        "aucLower": auc_interval.get("lower"),
+        "decisionThreshold": decision_threshold,
+        "selectivePrecision": selective_test.get("precision"),
+        "selectiveCoverage": selective_test.get("coverage"),
     }
     registry.upsert_model(
         {
@@ -608,23 +641,73 @@ def main() -> None:
     report_path = reports_dir / f"eval-{version}.json"
     report_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
 
+    return {
+        "version": version,
+        "dataset": meta.get("version"),
+        "algorithm": model_type,
+        "algorithmSelection": selection,
+        "splits": split_meta,
+        "metrics": flat_metrics(metrics),
+        "rawMetrics": flat_metrics(raw_metrics),
+        "calibration": calibration,
+        "baseline": flat_metrics(baseline_metrics),
+        "walkForward": walk_forward["aggregate"],
+        "walkForwardStability": stability,
+        "evaluation": {
+            "evaluationVersion": EVALUATION_VERSION,
+            "evaluatedAt": evaluated_at,
+            "decisionThreshold": decision_threshold,
+            "thresholdSelection": {
+                key: value for key, value in threshold_selection.items() if key != "sweep"
+            },
+            "selective": selective_test,
+            "thresholdSweep": threshold_sweep_test,
+            "aucInterval": auc_interval,
+            "brierSkill": skill,
+        },
+        "gates": gates,
+        "review": review,
+        "report": str(report_path),
+        "reportPath": report_path,
+        "reportPayload": report,
+        "activeVersionBefore": active_version,
+    }
+
+
+def main() -> None:
+    settings = get_settings()
+    parser = argparse.ArgumentParser(description="Train and evaluate a candidate model")
+    parser.add_argument("--dataset", type=Path, default=None)
+    parser.add_argument("--model-type", choices=list(ALGORITHMS), default="gradient_boosting")
+    parser.add_argument(
+        "--select-on-validation",
+        action="store_true",
+        help="Fit every algorithm and choose the one with the best validation AUC (the test block is not used)",
+    )
+    parser.add_argument("--timeframe", nargs="*", default=None, help="Restrict training to these timeframes")
+    parser.add_argument("--horizon", type=int, default=settings.train_horizon_bars)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--promote", action="store_true", help="Activate the model if all promotion gates pass")
+    args = parser.parse_args()
+
+    path = args.dataset or latest_dataset(settings.artifact_dir / "datasets")
+    result = run(
+        path,
+        model_type=args.model_type,
+        select=args.select_on_validation,
+        timeframes_filter=args.timeframe,
+        horizon=args.horizon,
+        seed=args.seed,
+    )
+    gates = result["gates"]
+    review = result["review"]
+    version = str(result["version"])
+    report = result["reportPayload"]
+    report_path = result["reportPath"]
+
     print(
         json.dumps(
-            {
-                "version": version,
-                "dataset": meta.get("version"),
-                "algorithm": model_type,
-                "algorithmSelection": selection,
-                "splits": split_meta,
-                "metrics": flat_metrics(metrics),
-                "rawMetrics": flat_metrics(raw_metrics),
-                "calibration": calibration,
-                "baseline": flat_metrics(baseline_metrics),
-                "walkForward": walk_forward["aggregate"],
-                "gates": gates,
-                "review": review,
-                "report": str(report_path),
-            },
+            {key: value for key, value in result.items() if key not in {"reportPath", "reportPayload"}},
             indent=2,
             default=str,
         )

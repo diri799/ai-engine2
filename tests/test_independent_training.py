@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 
 from app.config import get_settings
+from app.data.schemas import ModelRegistryResponse
 from app.evaluation.dataset_quality import assess_dataset_quality
 from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA
 from app.models import registry
@@ -150,6 +151,25 @@ def test_training_registers_a_blocked_candidate_and_never_activates(
     assert "thresholdSweep" in artifact["metrics"]
     assert "aucInterval" in artifact["metrics"]
     assert "walkForwardStability" in artifact["metrics"]
+
+    # Each evaluation carries its own provenance so a metric set can be traced
+    # to the candidate, dataset, schema and evaluation definition.
+    for record in entry["evaluations"]:
+        metrics = record["metrics"]
+        assert metrics["evaluationVersion"] == "model-eval-v1"
+        assert metrics["modelVersion"] == version
+        assert metrics["datasetVersion"] == "dsi-fixture"
+        assert metrics["featureSchemaVersion"] == FEATURE_SCHEMA
+        assert metrics["evaluatedAt"]
+
+    # The backend reads this exact registry payload; nested evaluation metrics
+    # would break its validation for every model.
+    response = ModelRegistryResponse(**registry.snapshot())
+    assert {evaluation.kind for evaluation in response.models[0].evaluations} >= {
+        "OUT_OF_SAMPLE",
+        "BASELINE",
+        "WALK_FORWARD",
+    }
 
     report = Path(str(result["report"]))
     assert report.is_file()

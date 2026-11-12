@@ -17,7 +17,18 @@ def artifact_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     get_settings.cache_clear()
 
 
-def _entry(version: str, gates: dict[str, bool] | None) -> dict[str, object]:
+def _gates(**failures: bool) -> dict[str, bool]:
+    gates = {name: True for name in registry.required_gates({"modelFamily": "technique"})}
+    gates.update(failures)
+    gates["all"] = all(value for key, value in gates.items() if key != "all")
+    return gates
+
+
+def _entry(
+    version: str,
+    gates: dict[str, bool] | None,
+    **overrides: object,
+) -> dict[str, object]:
     entry: dict[str, object] = {
         "version": version,
         "algorithm": "test",
@@ -28,6 +39,7 @@ def _entry(version: str, gates: dict[str, bool] | None) -> dict[str, object]:
     }
     if gates is not None:
         entry["promotionGates"] = gates
+    entry.update(overrides)
     return entry
 
 
@@ -39,15 +51,7 @@ def _write(artifact_dir: Path, entries: list[dict[str, object]]) -> None:
 
 
 def test_set_active_refuses_a_model_that_failed_gates(artifact_dir: Path) -> None:
-    _write(
-        artifact_dir,
-        [
-            _entry(
-                "failed",
-                {"all": False, "auc": False, "brier": True, "enoughSamples": True},
-            )
-        ],
-    )
+    _write(artifact_dir, [_entry("failed", _gates(auc=False))])
     with pytest.raises(ValueError, match="auc"):
         registry.set_active("failed")
     assert registry.active_version() is None
@@ -59,21 +63,64 @@ def test_set_active_refuses_a_model_without_recorded_gates(artifact_dir: Path) -
         registry.set_active("untested")
 
 
+def test_set_active_refuses_a_model_missing_a_required_gate(artifact_dir: Path) -> None:
+    gates = _gates()
+    gates.pop("aucConfidence")
+    gates["all"] = all(value for key, value in gates.items() if key != "all")
+    _write(artifact_dir, [_entry("partial", gates)])
+
+    with pytest.raises(ValueError, match="aucConfidence"):
+        registry.set_active("partial")
+    assert registry.active_version() is None
+
+
 def test_set_active_allows_a_model_that_passed_every_gate(artifact_dir: Path) -> None:
-    _write(artifact_dir, [_entry("passed", {"all": True, "auc": True, "brier": True})])
+    _write(artifact_dir, [_entry("passed", _gates())])
     registry.set_active("passed")
     assert registry.active_version() == "passed"
 
 
 def test_blockers_lists_only_failed_gates(artifact_dir: Path) -> None:
     blockers = registry.promotion_blockers(
-        _entry("mixed", {"all": False, "auc": False, "brier": True, "beatsBaseline": False})
+        _entry("mixed", _gates(auc=False, beatsBaseline=False))
     )
     assert blockers == ["auc", "beatsBaseline"]
 
 
+def test_assessment_describes_the_gate_vector_and_schema_compatibility(
+    artifact_dir: Path,
+) -> None:
+    _write(artifact_dir, [_entry("passed", _gates(), modelFamily="technique")])
+
+    assessment = registry.activation_assessment("passed")
+    assert assessment["eligible"] is True
+    assert assessment["candidateVersion"] == "passed"
+    assert assessment["modelFamily"] == "technique"
+    assert assessment["gateVector"] == list(registry.required_gates({"modelFamily": "technique"}))
+    assert set(assessment["gateResults"]) == set(assessment["gateVector"])
+    assert assessment["schemaCompatibility"] == {
+        "model": "features-v1",
+        "engine": "features-v1",
+        "compatible": True,
+    }
+    assert assessment["failureReasons"] == []
+
+
+def test_assessment_reports_gate_and_schema_failures(artifact_dir: Path) -> None:
+    entry = _entry("stale", _gates(auc=False), featureSchemaVersion="features-v0")
+    _write(artifact_dir, [entry])
+
+    assessment = registry.activation_assessment("stale")
+    assert assessment["eligible"] is False
+    assert assessment["gateResults"]["auc"] is False
+    assert assessment["schemaCompatibility"]["compatible"] is False
+    joined = " ".join(assessment["failureReasons"])
+    assert "auc" in joined
+    assert "feature schema" in joined
+
+
 def test_promotion_appends_an_audit_event(artifact_dir: Path) -> None:
-    _write(artifact_dir, [_entry("passed", {"all": True, "auc": True, "brier": True})])
+    _write(artifact_dir, [_entry("passed", _gates())])
     event = registry.set_active("passed", reason="reviewed")
     assert event["action"] == "PROMOTE"
     assert event["fromVersion"] is None
@@ -85,10 +132,7 @@ def test_promotion_appends_an_audit_event(artifact_dir: Path) -> None:
 
 
 def test_a_refused_promotion_does_not_append_history(artifact_dir: Path) -> None:
-    _write(
-        artifact_dir,
-        [_entry("failed", {"all": False, "auc": False, "brier": True})],
-    )
+    _write(artifact_dir, [_entry("failed", _gates(auc=False))])
     with pytest.raises(ValueError):
         registry.set_active("failed")
     assert registry.latest_history() == []
@@ -97,10 +141,7 @@ def test_a_refused_promotion_does_not_append_history(artifact_dir: Path) -> None
 def test_rollback_records_the_previous_version(artifact_dir: Path) -> None:
     _write(
         artifact_dir,
-        [
-            _entry("first", {"all": True, "auc": True}),
-            _entry("second", {"all": True, "auc": True}),
-        ],
+        [_entry("first", _gates()), _entry("second", _gates())],
     )
     registry.set_active("first")
     event = registry.set_active("second", reason="rollback")
@@ -110,9 +151,12 @@ def test_rollback_records_the_previous_version(artifact_dir: Path) -> None:
 
 
 def test_set_active_refuses_an_independent_family_model(artifact_dir: Path) -> None:
-    entry = _entry("indep", {"all": True, "auc": True, "brier": True})
-    entry["modelFamily"] = "independent"
-    entry["featureSchemaVersion"] = "independent-features-v1"
+    entry = _entry(
+        "indep",
+        _gates(),
+        modelFamily="independent",
+        featureSchemaVersion="independent-features-v1",
+    )
     _write(artifact_dir, [entry])
 
     with pytest.raises(ValueError, match="independent family"):
@@ -122,8 +166,7 @@ def test_set_active_refuses_an_independent_family_model(artifact_dir: Path) -> N
 
 
 def test_set_active_refuses_a_model_with_a_stale_feature_schema(artifact_dir: Path) -> None:
-    entry = _entry("stale", {"all": True, "auc": True, "brier": True})
-    entry["featureSchemaVersion"] = "features-v0"
+    entry = _entry("stale", _gates(), featureSchemaVersion="features-v0")
     _write(artifact_dir, [entry])
 
     with pytest.raises(ValueError, match="feature schema"):

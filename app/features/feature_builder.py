@@ -69,6 +69,15 @@ def _finite(value: float | None, default: float = 0.0) -> float:
     return number if math.isfinite(number) else default
 
 
+def _numeric(value: object) -> float | None:
+    """The measured value, or None when the input is absent or not finite."""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def build_features(
     frame: pd.DataFrame,
     structure: MarketStructure,
@@ -76,15 +85,61 @@ def build_features(
     candidate: Candidate,
     timestamp: datetime | None = None,
 ) -> dict[str, float]:
+    return build_features_with_quality(frame, structure, regime, candidate, timestamp)[0]
+
+
+def build_features_with_quality(
+    frame: pd.DataFrame,
+    structure: MarketStructure,
+    regime: MarketRegime,
+    candidate: Candidate,
+    timestamp: datetime | None = None,
+) -> tuple[dict[str, float], dict[str, object]]:
+    """Return the feature vector and the provenance of each input it needed.
+
+    A substitute is never applied silently: any input that was missing,
+    non-numeric or non-finite is listed in ``fallbackInputs`` so a dataset
+    builder can exclude the sample instead of training on an invented value.
+    """
     last = frame.iloc[-1]
-    close = _finite(last["close"])
-    atr = _finite(structure.atr_last, 0.0)
-    atr = atr if atr > 0 else 1e-9
-    rsi = _finite(last.get("rsi14"), 50.0)
-    macd_hist = _finite(last.get("macd_hist"), 0.0)
-    ema20 = _finite(last.get("ema20"), close)
-    ema50 = _finite(last.get("ema50"), close)
-    ema200 = _finite(last.get("ema200"), close)
+    fallbacks: list[str] = []
+
+    close_raw = _numeric(last["close"])
+    close = close_raw if close_raw is not None else 0.0
+    if close_raw is None:
+        fallbacks.append("close")
+
+    atr_raw = _numeric(structure.atr_last)
+    if atr_raw is None or atr_raw <= 0:
+        fallbacks.append("atr14")
+    atr = atr_raw if atr_raw is not None and atr_raw > 0 else 1e-9
+
+    rsi_raw = _numeric(last.get("rsi14"))
+    if rsi_raw is None:
+        fallbacks.append("rsi14")
+    rsi = rsi_raw if rsi_raw is not None else 50.0
+
+    macd_raw = _numeric(last.get("macd_hist"))
+    if macd_raw is None:
+        fallbacks.append("macd_hist")
+    macd_hist = macd_raw if macd_raw is not None else 0.0
+
+    def ema(name: str) -> float:
+        measured = _numeric(last.get(name))
+        if measured is None:
+            fallbacks.append(name)
+            return close
+        return measured
+
+    ema20 = ema("ema20")
+    ema50 = ema("ema50")
+    ema200 = ema("ema200")
+
+    volatility_raw = _numeric(last.get("volatility_pct"))
+    if volatility_raw is None:
+        fallbacks.append("volatility_pct")
+    volatility_pct = volatility_raw if volatility_raw is not None else 0.0
+
     stamp = timestamp or last["time"].to_pydatetime()
     stamp = stamp.astimezone(timezone.utc)
     session = session_for(stamp)
@@ -105,7 +160,7 @@ def build_features(
     setup = candidate.setup_type
     sweep_confluence = 1.0 if any(e.kind.value == "liquidity_sweep" for e in candidate.evidence) else 0.0
 
-    return {
+    features = {
         "htf_alignment": htf_alignment,
         "local_trend": local_trend,
         "regime_trending": 1.0 if regime in (MarketRegime.TRENDING_UP, MarketRegime.TRENDING_DOWN) else 0.0,
@@ -123,7 +178,7 @@ def build_features(
         "setup_score": candidate.score / 100.0,
         "rsi_centered": (rsi - 50.0) / 50.0,
         "macd_hist_atr": macd_hist / atr,
-        "atr_pct": _finite(last.get("volatility_pct"), 0.0),
+        "atr_pct": volatility_pct,
         "ema20_dist_atr": (close - ema20) / atr,
         "ema50_dist_atr": (close - ema50) / atr,
         "ema200_dist_atr": (close - ema200) / atr,
@@ -143,6 +198,13 @@ def build_features(
         "hour_cos": math.cos(hour_angle),
         "day_of_week": stamp.weekday() / 5.0,
     }
+
+    quality = {
+        "schemaVersion": FEATURE_SCHEMA_VERSION,
+        "fallbackInputs": sorted(set(fallbacks)),
+        "complete": not fallbacks,
+    }
+    return features, quality
 
 
 def vector(features: dict[str, float]) -> list[float]:
