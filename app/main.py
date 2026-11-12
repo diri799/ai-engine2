@@ -19,7 +19,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.api import analysis, health, independent
+from app.api import analysis, health, independent, training
 from app.config import ENGINE_VERSION, get_settings
 from app.models.inference import model_service
 
@@ -107,6 +107,7 @@ async def validation_handler(request: Request, exc: RequestValidationError):
 app.include_router(health.router)
 app.include_router(analysis.router)
 app.include_router(independent.router)
+app.include_router(training.router)
 
 
 @app.get("/", include_in_schema=False)

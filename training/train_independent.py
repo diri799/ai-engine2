@@ -20,6 +20,7 @@ from pathlib import Path
 
 import joblib
 import numpy as np
+import pandas as pd
 
 from app.config import get_settings
 from app.evaluation.dataset_quality import require_validated_dataset
@@ -114,7 +115,14 @@ def run(
             f"Dataset has {len(frame)} samples, below the minimum {settings.train_min_samples}."
         )
 
-    X = frame[list(FEATURE_NAMES)].fillna(0.0).to_numpy(dtype=float)
+    feature_frame = frame[list(FEATURE_NAMES)].apply(pd.to_numeric, errors="coerce")
+    if bool(feature_frame.isna().any().any()):
+        offenders = sorted(feature_frame.columns[feature_frame.isna().any()].tolist())
+        raise SystemExit(
+            f"Dataset has missing feature values for {offenders}; rebuild it instead of "
+            "substituting zeros at training time."
+        )
+    X = feature_frame.to_numpy(dtype=float)
     y = frame["label"].astype(int).to_numpy()
     if len(np.unique(y)) < 2:
         raise SystemExit("Dataset contains a single class; a model cannot be trained or evaluated.")

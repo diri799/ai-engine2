@@ -544,3 +544,168 @@ def test_an_adaptation_can_be_approved_and_rolled_back_over_http(store: Path):
             "/independent/adaptations/deadbeef/approve", json={}, headers=headers
         )
         assert missing.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Realized versus mark-to-market R
+# ---------------------------------------------------------------------------
+
+
+def test_a_legacy_expiry_value_is_moved_out_of_realized_r():
+    record = learning.parse_outcome(
+        _outcome(1, status="EXPIRED_AFTER_ENTRY", realized=0.4)
+    )
+
+    # Older rows stored mark-to-market R in realizedR. It is not a close.
+    assert record.realized_r is None
+    assert record.unrealized_r == 0.4
+
+
+def test_an_expiry_keeps_an_explicit_unrealized_value():
+    record = learning.parse_outcome(
+        {
+            **_outcome(2, status="EXPIRED_AFTER_ENTRY", realized=None),
+            "unrealizedR": -0.25,
+        }
+    )
+
+    assert record.realized_r is None
+    assert record.unrealized_r == -0.25
+
+
+def test_expired_mark_to_market_is_reported_separately_from_decisive_r():
+    records = [
+        learning.parse_outcome(_outcome(1, realized=2.0)),
+        learning.parse_outcome(_outcome(2, status="STOP_REACHED", realized=-1.0)),
+        learning.parse_outcome(
+            {
+                **_outcome(3, status="EXPIRED_AFTER_ENTRY", realized=None),
+                "unrealizedR": 0.4,
+            }
+        ),
+        learning.parse_outcome(
+            {
+                **_outcome(4, status="EXPIRED_AFTER_ENTRY", realized=None),
+                "unrealizedR": -0.2,
+            }
+        ),
+    ]
+    overall = learning.summarise(records)["overall"]
+
+    assert overall["decisive"] == 2
+    assert overall["wins"] == 1
+    assert overall["losses"] == 1
+    assert overall["expectancyR"] == pytest.approx(0.5)
+    assert overall["totalR"] == pytest.approx(1.0)
+    assert overall["expiredAfterEntry"] == 2
+    assert overall["expiredMarkToMarketR"] == pytest.approx(0.1)
+
+
+def test_a_profitable_mark_to_market_never_becomes_a_win():
+    records = [
+        learning.parse_outcome(
+            {
+                **_outcome(1, status="EXPIRED_AFTER_ENTRY", realized=None),
+                "unrealizedR": 1.5,
+            }
+        ),
+        learning.parse_outcome(
+            {
+                **_outcome(2, status="EXPIRED_AFTER_ENTRY", realized=None),
+                "unrealizedR": 0.5,
+            }
+        ),
+    ]
+    overall = learning.summarise(records)["overall"]
+
+    assert overall["decisive"] == 0
+    assert overall["wins"] == 0
+    assert overall["losses"] == 0
+    assert overall["winRate"] is None
+    assert overall["expectancyR"] is None
+    assert overall["totalR"] is None
+    assert overall["insufficient"] is True
+    assert overall["expiredMarkToMarketR"] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# Durable restoration of approved adaptations
+# ---------------------------------------------------------------------------
+
+
+def _active_record(store: Path, kind: str = "BLOCK_PAIR") -> dict[str, object]:
+    learning.ingest([_weak_pair(index) for index in range(30)], directory=store)
+    proposal = next(
+        item for item in learning.load_history(100, store) if item["kind"] == kind
+    )
+    activated = learning.activate(
+        str(proposal["fingerprint"]), approved_by="operator-1", directory=store
+    )
+    return next(
+        item
+        for item in activated["history"]
+        if item["fingerprint"] == proposal["fingerprint"]
+    )
+
+
+def test_an_approved_adaptation_is_restored_after_the_engine_store_is_lost(
+    store: Path,
+):
+    approved = _active_record(store)
+    version = str(approved["policyVersion"])
+    assert version.startswith("policy-")
+
+    # A restart on a host without a persistent volume loses every artifact.
+    for path in store.glob("*.json"):
+        path.unlink()
+
+    restored = learning.ingest([], approved_adaptations=[approved], directory=store)
+    assert restored["restoredAdaptations"] == 1
+    policy = load_policy(store)
+    assert policy.pair_blocks == ("EUR/USD",)
+    assert policy.version == version
+    # The second sync is idempotent: nothing is applied twice.
+    again = learning.ingest([], approved_adaptations=[approved], directory=store)
+    assert again["restoredAdaptations"] == 0
+    assert load_policy(store).pair_blocks == ("EUR/USD",)
+
+
+def test_a_rolled_back_or_unapproved_adaptation_is_never_revived(store: Path):
+    approved = _active_record(store)
+    for path in store.glob("*.json"):
+        path.unlink()
+
+    for status in ("ROLLED_BACK", "PROPOSED"):
+        result = learning.ingest(
+            [],
+            approved_adaptations=[{**approved, "status": status}],
+            directory=store,
+        )
+        assert result["restoredAdaptations"] == 0
+        assert load_policy(store) == DEFAULT_POLICY
+
+
+def test_restoring_a_tampered_floor_record_is_clamped_to_the_coded_limits(
+    store: Path,
+):
+    record = {
+        "fingerprint": "raise-floors-tampered",
+        "kind": "RAISE_FLOORS",
+        "scope": "overall",
+        "key": "all",
+        "source": "PREDICTION",
+        "fromValue": "0.25/0.20",
+        "toValue": "0.99/0.99",
+        "decisive": 60,
+        "status": "ACTIVE",
+        "activatedAt": "2026-11-10T00:00:00+00:00",
+        "policyVersion": "policy-2026-11-10-7",
+    }
+
+    result = learning.ingest([], approved_adaptations=[record], directory=store)
+
+    assert result["restoredAdaptations"] == 1
+    policy = load_policy(store)
+    assert policy.min_bias == 0.60
+    assert policy.min_confidence == 0.50
+    assert policy.pair_blocks == ()

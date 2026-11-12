@@ -55,7 +55,7 @@ def test_a_clean_dataset_passes_every_check():
     assert report["validatedAt"]
 
 
-def test_nan_features_block_the_dataset():
+def test_a_nan_feature_blocks_the_dataset():
     frame = _frame()
     frame.loc[1, "featureA"] = float("nan")
 
@@ -64,6 +64,26 @@ def test_nan_features_block_the_dataset():
     assert report["status"] == "FAIL"
     assert "feature_finite" in report["blockers"]
     assert report["featureAudit"]["nanCounts"] == {"featureA": 1}
+
+
+def test_a_core_feature_that_is_entirely_zero_blocks_the_dataset():
+    frame = _frame()
+    frame["featureA"] = 0.0
+
+    report = _assess(frame, core_features=["featureA", "featureB"])
+
+    assert report["status"] == "FAIL"
+    assert "core_features_measured" in report["blockers"]
+    assert report["featureAudit"]["allZeroCoreFeatures"] == ["featureA"]
+
+
+def test_core_features_are_only_checked_when_declared():
+    frame = _frame()
+    frame["featureA"] = 0.0
+
+    report = _assess(frame)
+
+    assert "core_features_measured" not in report["blockers"]
 
 
 def test_duplicate_observations_block_the_dataset():

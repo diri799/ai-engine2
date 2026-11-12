@@ -178,6 +178,8 @@ class IndependentDecision:
     data_timestamp: datetime
     limitations: list[str]
     policy_version: str
+    feature_quality: dict[str, str] = field(default_factory=dict)
+    feature_metadata: dict[str, object] = field(default_factory=dict)
 
     def as_dict(self) -> IndependentDecisionOut:
         return IndependentDecisionOut(
@@ -217,6 +219,10 @@ class IndependentDecision:
                 if math.isfinite(float(value))
             },
             featureSchemaVersion=FEATURE_SCHEMA,
+            featureQuality={
+                **self.feature_metadata,
+                "provenance": dict(self.feature_quality),
+            },
             dataTimestamp=self.data_timestamp,
             limitations=list(self.limitations),
         )
@@ -500,6 +506,8 @@ def decide_independent(
             invalidation=invalidation,
             supporting=supporting,
             features=features.values,
+            feature_quality=dict(features.quality),
+            feature_metadata=dict(features.metadata),
             data_timestamp=data_timestamp,
             limitations=limitations,
             policy_version=policy.version,
@@ -529,6 +537,8 @@ def decide_independent(
             invalidation=list(narrative.invalidation),
             supporting=supporting,
             features=features.values,
+            feature_quality=dict(features.quality),
+            feature_metadata=dict(features.metadata),
             data_timestamp=data_timestamp,
             limitations=_limitations(),
             policy_version=policy.version,
@@ -607,6 +617,8 @@ def decide_independent(
         invalidation=_unique(invalidation),
         supporting=supporting,
         features=features.values,
+        feature_quality=dict(features.quality),
+        feature_metadata=dict(features.metadata),
         data_timestamp=data_timestamp,
         limitations=_limitations(),
         policy_version=policy.version,

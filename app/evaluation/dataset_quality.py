@@ -48,6 +48,7 @@ def assess_dataset_quality(
     min_samples: int,
     min_decisive: int,
     duplicate_keys: Sequence[str],
+    core_features: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Return the recorded quality report for one dataset.
 
@@ -99,6 +100,12 @@ def assess_dataset_quality(
     )
     decisive_count = sum(normalised_labels.get(label, 0) for label in ("0", "1"))
     exclusion_reasons = exclusions.get("byReason") if isinstance(exclusions, Mapping) else None
+    all_zero_core = [
+        name
+        for name in core_features
+        if name in dataset.columns
+        and bool((pd.to_numeric(dataset[name], errors="coerce").fillna(0.0) == 0).all())
+    ]
 
     checks = [
         {
@@ -143,6 +150,16 @@ def assess_dataset_quality(
                 f"Constant features: {', '.join(constant_features)}."
                 if constant_features
                 else "Every feature varies."
+            ),
+        },
+        {
+            "key": "core_features_measured",
+            "label": "Core price-derived features carry a non-zero signal",
+            "passed": not all_zero_core,
+            "detail": (
+                f"All-zero core features: {', '.join(all_zero_core)}."
+                if all_zero_core
+                else "Every core feature varies around zero as expected."
             ),
         },
         {
@@ -210,6 +227,7 @@ def assess_dataset_quality(
             "nanCounts": nan_counts,
             "infiniteCounts": infinite_counts,
             "constantFeatures": constant_features,
+            "allZeroCoreFeatures": all_zero_core,
             "allFinite": not nan_counts and not infinite_counts,
         },
         "exclusions": dict(exclusions),

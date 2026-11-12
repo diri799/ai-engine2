@@ -34,6 +34,9 @@ router = APIRouter()
 class LearnRequest(BaseModel):
     outcomes: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
     executedTrades: list[dict[str, Any]] = Field(default_factory=list, max_length=5000)
+    #: Approved adaptations owned by the backend. The engine's artifact store is
+    #: ephemeral, so these are re-applied idempotently after a restart.
+    adaptations: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
 
 
 class ApproveRequest(BaseModel):
@@ -50,10 +53,17 @@ class RollbackRequest(BaseModel):
     tags=["independent"],
 )
 def learn(request: LearnRequest) -> dict[str, Any]:
-    if not request.outcomes and not request.executedTrades:
-        raise HTTPException(status_code=400, detail="At least one outcome or trade is required")
+    if not request.outcomes and not request.executedTrades and not request.adaptations:
+        raise HTTPException(
+            status_code=400,
+            detail="At least one outcome, trade or approved adaptation is required",
+        )
     try:
-        return learning.ingest(request.outcomes, trades=request.executedTrades)
+        return learning.ingest(
+            request.outcomes,
+            trades=request.executedTrades,
+            approved_adaptations=request.adaptations,
+        )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except Exception:  # noqa: BLE001 - never leak internals

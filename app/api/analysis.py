@@ -12,12 +12,18 @@ import logging
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 
-from app.config import get_settings
+from app.config import FEATURE_SCHEMA_VERSION, get_settings
 from app.data.schemas import AnalysisRequest, AnalysisResponse, ModelRegistryResponse
 from app.data.validation import DataValidationError
+from app.features.feature_builder import FEATURE_NAMES as TECHNIQUE_FEATURE_NAMES
+from app.independent.features import feature_schema as independent_feature_schema
 from app.models import registry
 from app.models.inference import model_service
 from app.strategies.pipeline import run_analysis
+
+
+def technique_feature_schema() -> dict[str, object]:
+    return {"version": FEATURE_SCHEMA_VERSION, "features": list(TECHNIQUE_FEATURE_NAMES)}
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -57,6 +63,34 @@ def analyze(request: AnalysisRequest) -> AnalysisResponse:
 )
 def list_models() -> ModelRegistryResponse:
     return ModelRegistryResponse(**registry.snapshot())
+
+
+@router.get("/internal/v1/model/info", dependencies=[Depends(require_service_token)], tags=["models"])
+def model_info() -> dict[str, object]:
+    status = model_service.status()
+    return {
+        "activeModel": status.get("version"),
+        "loadError": status.get("error"),
+        "models": [
+            {
+                "version": model.get("version"),
+                "algorithm": model.get("algorithm"),
+                "stage": model.get("stage"),
+                "featureSchemaVersion": model.get("featureSchemaVersion"),
+                "datasetVersion": model.get("datasetVersion"),
+            }
+            for model in registry.load()["models"]
+        ],
+    }
+
+
+@router.get(
+    "/internal/v1/features/schema",
+    dependencies=[Depends(require_service_token)],
+    tags=["models"],
+)
+def features_schema() -> dict[str, object]:
+    return {"technique": technique_feature_schema(), "independent": independent_feature_schema()}
 
 
 @router.post(

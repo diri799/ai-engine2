@@ -48,7 +48,7 @@ from app.engines.statistical_engine import analyse_statistical
 from app.evaluation.dataset_quality import assess_dataset_quality
 from app.features.indicators import add_indicators, session_for
 from app.features.market_structure import analyse
-from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA, MIN_BARS
+from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA, MIN_BARS, REQUIRED_FEATURES
 from app.independent.generator import MODEL_VERSION, decide_independent
 from app.independent.labels import label_independent_trade
 from app.models import registry
@@ -131,7 +131,9 @@ def build(
     actionable = 0
     declined = 0
     unresolved = 0
-    missing_features = 0
+    excluded_for_features = 0
+    feature_fallbacks: Counter[str] = Counter()
+    feature_exclusions: Counter[str] = Counter()
     veto_counts: Counter[str] = Counter()
     outcome_counts: Counter[str] = Counter()
     horizon_bounds: list[int] = []
@@ -256,13 +258,29 @@ def build(
                 "mfeR": label.mfe_r,
                 "maeR": label.mae_r,
             }
+            provenance = dict(decision.feature_quality or {})
+            if not provenance:
+                excluded_for_features += 1
+                feature_exclusions["missing_provenance"] += 1
+                continue
+            absent = [name for name in FEATURE_NAMES if name not in decision.features]
+            unmeasured = [
+                name for name in REQUIRED_FEATURES if provenance.get(name) != "computed"
+            ]
+            if absent or unmeasured:
+                # A substituted or missing required input is not a measurement.
+                # Dropping the row is the only honest option: zero-filling it
+                # would teach the model from numbers the market never produced.
+                excluded_for_features += 1
+                for name in absent:
+                    feature_exclusions[f"missing:{name}"] += 1
+                for name in unmeasured:
+                    feature_exclusions[f"fallback:{name}"] += 1
+                continue
             for name in FEATURE_NAMES:
-                value = decision.features.get(name)
-                if value is None:
-                    missing_features += 1
-                    row[name] = 0.0
-                else:
-                    row[name] = float(value)
+                row[name] = float(decision.features[name])
+                if provenance.get(name) != "computed":
+                    feature_fallbacks[name] += 1
             rows.append(row)
 
     if not rows:
@@ -284,13 +302,15 @@ def build(
     }
     ambiguous = int(outcome_counts.get("ambiguous", 0))
     exclusions = {
-        "total": declined + unresolved,
+        "total": declined + unresolved + excluded_for_features,
         "byReason": {
             "declined_no_trade": declined,
             "ambiguous_label": ambiguous,
             "unresolved_label": unresolved - ambiguous,
+            "unmeasured_features": excluded_for_features,
             "skipped_series": len(skipped_frames),
         },
+        "featureExclusions": dict(feature_exclusions.most_common()),
         "noTradeReasons": dict(veto_counts.most_common(12)),
         "series": skipped_frames,
     }
@@ -305,6 +325,7 @@ def build(
         min_samples=settings.train_min_samples,
         min_decisive=settings.train_min_decisive,
         duplicate_keys=("pair", "timeframe", "signalTime"),
+        core_features=REQUIRED_FEATURES,
     )
 
     meta = {
@@ -343,7 +364,8 @@ def build(
             "actionableDecisions": actionable,
             "declinedNoTrade": declined,
             "unresolvedLabels": unresolved,
-            "missingFeatureValues": missing_features,
+            "excludedForUnmeasuredFeatures": excluded_for_features,
+            "optionalFallbacksUsed": dict(feature_fallbacks.most_common()),
             "candidateFiltering": "none",
             "techniquesEngineUsed": False,
             "ruleEngineUsed": False,

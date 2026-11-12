@@ -372,6 +372,10 @@ class IndependentDecisionOut(BaseModel):
     supportingEvidence: list[str]
     features: dict[str, float]
     featureSchemaVersion: str
+    #: How each feature was produced (``computed`` / ``fallback`` /
+    #: ``unavailable``) plus counts, zero-valued names and whether a required
+    #: feature had to be substituted. Absent only for legacy payloads.
+    featureQuality: dict[str, object] = Field(default_factory=dict)
     dataTimestamp: datetime
     limitations: list[str]
 

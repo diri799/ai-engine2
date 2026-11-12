@@ -486,3 +486,16 @@ def test_only_an_approved_adaptation_changes_the_next_independent_decision(learn
     assert any("learning policy" in veto for veto in after.vetoes)
     # The prediction records the exact configuration that produced it.
     assert after.policy_version == approved.version
+    provenance = after.as_dict()
+    assert provenance.policyVersion == approved.version
+    assert provenance.featureSchemaVersion == FEATURE_SCHEMA
+    assert provenance.modelVersion
+
+    learning.rollback(fingerprint, rolled_back_by="operator-1", directory=learning_store)
+    restored = load_policy(learning_store)
+    assert restored.pair_blocks == ()
+    assert restored.version not in {proposed.version, approved.version}
+    final = _decide(payload, assessments, restored)
+    # The reversal reaches the next decision too, not just the stored policy.
+    assert final.action == "BUY"
+    assert final.policy_version == restored.version

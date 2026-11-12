@@ -19,6 +19,7 @@ restart is safe and produces the same report.
 
 from __future__ import annotations
 
+import json
 import math
 import threading
 from dataclasses import dataclass
@@ -31,6 +32,7 @@ from app.independent import executed
 from app.independent.policy import (
     MAX_BIAS_FLOOR,
     MAX_CONFIDENCE_FLOOR,
+    MAX_POLICY_HISTORY,
     MIN_BIAS_FLOOR,
     MIN_CONFIDENCE_FLOOR,
     IndependentPolicy,
@@ -88,6 +90,8 @@ class VerifiedOutcome:
     resolved_at: str | None
     entry_reached: bool = True
     evaluation_version: str | None = None
+    #: Mark-to-market R of a position still open at expiry. Never realized.
+    unrealized_r: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -100,6 +104,7 @@ class VerifiedOutcome:
             "session": self.session,
             "status": self.status,
             "realizedR": self.realized_r,
+            "unrealizedR": self.unrealized_r,
             "resolvedAt": self.resolved_at,
             "entryReached": self.entry_reached,
             "evaluationVersion": self.evaluation_version,
@@ -133,6 +138,23 @@ def parse_outcome(payload: dict[str, Any]) -> VerifiedOutcome:
             raise ValueError("realizedR must be numeric or null") from error
         if not math.isfinite(realized):
             raise ValueError("realizedR must be finite")
+    raw_unrealized = payload.get("unrealizedR")
+    unrealized: float | None
+    if raw_unrealized is None:
+        unrealized = None
+    else:
+        try:
+            unrealized = float(raw_unrealized)
+        except (TypeError, ValueError) as error:
+            raise ValueError("unrealizedR must be numeric or null") from error
+        if not math.isfinite(unrealized):
+            raise ValueError("unrealizedR must be finite")
+    if status == "EXPIRED_AFTER_ENTRY":
+        # A row written before the split stored mark-to-market R as realized.
+        # Move it here; an entered expiry never realizes a result.
+        if unrealized is None:
+            unrealized = realized
+        realized = None
     session = payload.get("session")
     raw_version = payload.get("evaluationVersion")
     evaluation_version = str(raw_version).strip() if raw_version else None
@@ -157,6 +179,7 @@ def parse_outcome(payload: dict[str, Any]) -> VerifiedOutcome:
         resolved_at=str(payload.get("resolvedAt")) if payload.get("resolvedAt") else None,
         entry_reached=entry_reached,
         evaluation_version=evaluation_version,
+        unrealized_r=unrealized,
     )
 
 
@@ -197,6 +220,8 @@ class ScopeStat:
     data_insufficient: int = 0
     median_r: float | None = None
     profit_factor: float | None = None
+    #: Mean mark-to-market R of entered expiries. Never realized.
+    expired_mark_to_market_r: float | None = None
     period_start: str | None = None
     period_end: str | None = None
     insufficient: bool = True
@@ -225,6 +250,7 @@ class ScopeStat:
             "medianR": self.median_r,
             "totalR": self.total_r,
             "profitFactor": self.profit_factor,
+            "expiredMarkToMarketR": self.expired_mark_to_market_r,
             "periodStart": self.period_start,
             "periodEnd": self.period_end,
             "insufficient": self.insufficient,
@@ -262,6 +288,7 @@ class ScopeStat:
             data_insufficient=int(entry.get("dataInsufficient", 0)),
             median_r=entry.get("medianR"),
             profit_factor=entry.get("profitFactor"),
+            expired_mark_to_market_r=entry.get("expiredMarkToMarketR"),
             period_start=entry.get("periodStart"),
             period_end=entry.get("periodEnd"),
             insufficient=bool(entry.get("insufficient", True)),
@@ -341,6 +368,11 @@ def _stat(scope: str, key: str, rows: list[VerifiedOutcome]) -> ScopeStat:
         key=lambda row: row.resolved_at or "",
     )
     results = [row.realized_r for row in decisive_rows if row.realized_r is not None]
+    expired_values = [
+        row.unrealized_r
+        for row, cls in zip(rows, classes)
+        if cls == "EXPIRED_AFTER_ENTRY" and row.unrealized_r is not None
+    ]
     positive = sum(value for value in results if value > 0)
     negative = sum(value for value in results if value < 0)
     stamps = sorted(row.resolved_at for row in rows if row.resolved_at)
@@ -357,6 +389,7 @@ def _stat(scope: str, key: str, rows: list[VerifiedOutcome]) -> ScopeStat:
         median_r=_median(results),
         total_r=round(sum(results), 4) if results else None,
         profit_factor=round(positive / abs(negative), 4) if negative < 0 else None,
+        expired_mark_to_market_r=_mean(expired_values),
         entry_reached=sum(1 for cls in classes if cls in ENTERED_CLASSES),
         entry_not_reached=sum(1 for cls in classes if cls == "ENTRY_NOT_REACHED"),
         invalidated=sum(1 for cls in classes if cls == "INVALIDATED"),
@@ -1025,6 +1058,23 @@ def _proposal_record(
     }
 
 
+def _next_policy_version(
+    timestamp: str, policy: IndependentPolicy, directory: Path | None = None
+) -> str:
+    """A version that changes on every activation, rollback or restore.
+
+    Counting retained snapshots rather than proposals — plus a digest of the
+    resulting configuration — keeps two changes made on the same day from
+    sharing a version, which would make the provenance carried by a prediction
+    ambiguous.
+    """
+    sequence = len(load_policy_history(MAX_POLICY_HISTORY, directory)) + 1
+    digest = fingerprint(
+        "POLICY", timestamp[:10], json.dumps(policy.as_dict(), sort_keys=True)
+    )[:8]
+    return f"policy-{timestamp[:10]}-{sequence}-{digest}"
+
+
 def _apply_record(record: dict[str, Any], current: IndependentPolicy) -> IndependentPolicy:
     """Compute the policy an approved proposal produces. It never loosens."""
     kind = record.get("kind")
@@ -1044,8 +1094,10 @@ def _apply_record(record: dict[str, Any], current: IndependentPolicy) -> Indepen
         if len(parts) != 2:
             raise ValueError("raise-floors proposal carries no target floors")
         try:
-            bias = max(bias, float(parts[0]))
-            confidence = max(confidence, float(parts[1]))
+            bias = max(bias, min(MAX_BIAS_FLOOR, float(parts[0])))
+            confidence = max(
+                confidence, min(MAX_CONFIDENCE_FLOOR, float(parts[1]))
+            )
         except ValueError as error:
             raise ValueError("raise-floors proposal carries invalid floors") from error
     else:
@@ -1092,7 +1144,7 @@ def _activate_locked(
         raise ValueError("a descriptive finding cannot change policy")
     current = load_policy(directory)
     target = _apply_record(record, current)
-    version = f"policy-{timestamp[:10]}-{len(history) + 1}"
+    version = _next_policy_version(timestamp, target, directory)
     target = IndependentPolicy(
         version=version,
         pair_blocks=target.pair_blocks,
@@ -1167,9 +1219,8 @@ def rollback(
             raise ValueError("no retained configuration to restore")
         current = load_policy(directory)
         timestamp = _utc_now(now)
-        version = f"policy-{timestamp[:10]}-{len(history) + 1}"
         restored = IndependentPolicy(
-            version=version,
+            version=current.version,
             pair_blocks=tuple(previous.get("pairBlocks") or ()),
             regime_blocks=tuple(previous.get("regimeBlocks") or ()),
             min_bias=float(previous.get("minBias", MIN_BIAS_FLOOR)),
@@ -1178,7 +1229,7 @@ def rollback(
         )
         # Re-apply the coded clamps so a corrupted snapshot cannot loosen policy.
         restored = IndependentPolicy(
-            version=version,
+            version=_next_policy_version(timestamp, restored, directory),
             pair_blocks=restored.pair_blocks,
             regime_blocks=restored.regime_blocks,
             min_bias=max(MIN_BIAS_FLOOR, min(MAX_BIAS_FLOOR, restored.min_bias)),
@@ -1191,7 +1242,7 @@ def rollback(
             status="ROLLED_BACK",
             rolledBackAt=timestamp,
             rolledBackByUserId=rolled_back_by,
-            rolledBackToVersion=version,
+            rolledBackToVersion=restored.version,
         )
         save_policy(restored, directory)
         append_policy_history(
@@ -1233,10 +1284,113 @@ def _link_adaptations(
                 break
 
 
+def _restore_locked(
+    approved: Iterable[dict[str, Any]],
+    *,
+    history: list[dict[str, Any]],
+    timestamp: str,
+    directory: Path | None,
+) -> int:
+    """Re-apply durably approved adaptations after the engine store is lost.
+
+    The backend is the durable owner of the approval record: its artifact
+    directory is ephemeral on hosts without a persistent volume, so a restart
+    would otherwise silently return the generator to the coded defaults while
+    the dashboard still reports an active adaptation. Each entry must declare
+    an ACTIVE adaptation with a fingerprint and a known kind. Locally ACTIVE
+    entries are skipped as already applied and ROLLED_BACK entries are never
+    revived. Applying stays monotonic — a record can only withhold a scope or
+    raise a floor — and the coded clamps always win.
+    """
+    current = load_policy(directory)
+    by_fingerprint = {
+        str(item.get("fingerprint")): item
+        for item in history
+        if item.get("fingerprint")
+    }
+    restored = 0
+    ordered = sorted(
+        (item for item in approved if isinstance(item, dict)),
+        key=lambda item: str(item.get("activatedAt") or ""),
+    )
+    for item in ordered:
+        fingerprint_value = item.get("fingerprint")
+        if not isinstance(fingerprint_value, str) or not fingerprint_value:
+            continue
+        if str(item.get("status") or "ACTIVE").upper() != "ACTIVE":
+            continue
+        existing = by_fingerprint.get(fingerprint_value)
+        if existing is not None and _normalised_status(existing.get("status")) != "PROPOSED":
+            continue
+        record = existing if existing is not None else dict(item)
+        previous = current
+        try:
+            current = _apply_record(record, current)
+        except ValueError:
+            continue
+        version = str(item.get("policyVersion") or record.get("policyVersion") or "")
+        current = IndependentPolicy(
+            version=version or current.version,
+            pair_blocks=current.pair_blocks,
+            regime_blocks=current.regime_blocks,
+            min_bias=max(MIN_BIAS_FLOOR, min(MAX_BIAS_FLOOR, current.min_bias)),
+            min_confidence=max(
+                MIN_CONFIDENCE_FLOOR, min(MAX_CONFIDENCE_FLOOR, current.min_confidence)
+            ),
+            derived_from=max(current.derived_from, int(record.get("decisive") or 0)),
+        )
+        record.update(
+            status="ACTIVE",
+            approvalBasis=record.get("approvalBasis") or "OPERATOR",
+            approvedAt=record.get("approvedAt") or timestamp,
+            activatedAt=record.get("activatedAt") or timestamp,
+            policyVersion=current.version,
+            previousPolicyVersion=record.get("previousPolicyVersion")
+            or previous.version,
+            previousPolicy=record.get("previousPolicy") or previous.as_dict(),
+        )
+        if existing is None:
+            history.append(record)
+            by_fingerprint[fingerprint_value] = record
+        save_policy(current, directory)
+        append_policy_history(
+            current,
+            changed_at=timestamp,
+            adaptation_fingerprint=fingerprint_value,
+            previous_version=previous.version,
+            reason="restored an approved adaptation after the engine store was lost",
+            directory=directory,
+        )
+        restored += 1
+    if restored:
+        atomic_write(adaptations_path(directory), history)
+    return restored
+
+
+def restore_approved(
+    approved: Iterable[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    directory: Path | None = None,
+) -> int:
+    """Restore durably approved adaptations. Safe to call on every sync."""
+    entries = [item for item in approved if isinstance(item, dict)]
+    if not entries:
+        return 0
+    with _LOCK:
+        return _restore_locked(
+            entries,
+            history=_load_history_list(directory),
+            timestamp=_utc_now(now),
+            directory=directory,
+        )
+
+
 def ingest(
     incoming: Iterable[dict[str, Any]],
     *,
     trades: Iterable[dict[str, Any]] = (),
+    approved_adaptations: Iterable[dict[str, Any]] = (),
     now: datetime | None = None,
     directory: Path | None = None,
 ) -> dict[str, Any]:
@@ -1252,6 +1406,13 @@ def ingest(
     counted as a conflict and the original record is kept.
     """
     with _LOCK:
+        history = _load_history_list(directory)
+        restored = _restore_locked(
+            [item for item in approved_adaptations if isinstance(item, dict)],
+            history=history,
+            timestamp=_utc_now(now),
+            directory=directory,
+        )
         stored = load_outcomes(directory)
         accepted = 0
         unchanged = 0
@@ -1271,6 +1432,7 @@ def ingest(
             same_classification = (
                 existing.status == outcome.status
                 and existing.realized_r == outcome.realized_r
+                and existing.unrealized_r == outcome.unrealized_r
                 and existing.entry_reached == outcome.entry_reached
             )
             if same_classification:
@@ -1313,7 +1475,6 @@ def ingest(
         _candidate, adaptations = next_policy(records, current, trades=trade_records)
         timestamp = _utc_now(now)
 
-        history = _load_history_list(directory)
         known = {item.get("fingerprint") for item in history}
         proposed: list[dict[str, Any]] = []
         for adaptation in adaptations:
@@ -1376,6 +1537,7 @@ def ingest(
             "rejected": rejected,
             "applied": 0,
             "proposed": len(proposed),
+            "restoredAdaptations": restored,
             "report": report,
             "tradesIngested": trade_result["ingested"],
             "tradesUnchanged": trade_result["unchanged"],
