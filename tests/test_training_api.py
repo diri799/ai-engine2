@@ -25,10 +25,12 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     training._JOBS.clear()
     training._set_active(None)
     training._LOADED_DIR = None
+    training._CANCEL_REQUESTS.clear()
     yield TestClient(app)
     training._JOBS.clear()
     training._set_active(None)
     training._LOADED_DIR = None
+    training._CANCEL_REQUESTS.clear()
     get_settings.cache_clear()
 
 
@@ -73,6 +75,19 @@ def _wait(client: TestClient, run_id: str, timeout: float = 5.0) -> dict:
             return body
         time.sleep(0.01)
     raise AssertionError(f"training run did not finish: {body}")
+
+
+def _wait_status(client: TestClient, run_id: str, target: str, timeout: float = 5.0) -> dict:
+    deadline = time.time() + timeout
+    body: dict = {}
+    while time.time() < deadline:
+        body = client.get(f"/internal/v1/training/runs/{run_id}", headers=HEADERS).json()
+        if body["status"] == target:
+            return body
+        if body["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
+            raise AssertionError(f"run reached {body['status']} before {target}")
+        time.sleep(0.01)
+    raise AssertionError(f"run did not reach {target}: {body}")
 
 
 def test_training_endpoints_require_the_service_token(client: TestClient):
@@ -368,3 +383,123 @@ def test_the_technique_family_uses_the_technique_pipeline(
     stored = json.loads(_record_file(tmp_path, "run-tech-000001").read_text())
     assert stored["family"] == "technique"
     assert stored["status"] == "COMPLETED"
+
+
+def test_cancel_requires_the_service_token(client: TestClient):
+    assert (
+        client.post("/internal/v1/training/runs/run-12345678/cancel").status_code == 401
+    )
+
+
+def test_a_building_run_can_be_cancelled_before_training_starts(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    release = threading.Event()
+    trained: list[object] = []
+
+    def slow_build(**kwargs):
+        release.wait(timeout=5)
+        dataset = Path(kwargs["output_dir"]) / "dsi-20261112000000.csv.gz"
+        dataset.parent.mkdir(parents=True, exist_ok=True)
+        dataset.write_bytes(b"fixture")
+        return dataset
+
+    def fake_run(path, **kwargs):
+        trained.append(path)
+        return {"version": "model-ind-1", "decision": "REJECT"}
+
+    monkeypatch.setattr(training.build_independent_dataset, "build", slow_build)
+    monkeypatch.setattr(training.train_independent, "run", fake_run)
+
+    try:
+        assert (
+            client.post("/internal/v1/training/runs", json=_payload(), headers=HEADERS).status_code
+            == 202
+        )
+        _wait_status(client, "run-12345678", "BUILDING")
+        cancel = client.post("/internal/v1/training/runs/run-12345678/cancel", headers=HEADERS)
+        assert cancel.status_code == 200
+        assert cancel.json()["status"] == "CANCELLED"
+    finally:
+        release.set()
+
+    deadline = time.time() + 5
+    while time.time() < deadline and training._ACTIVE is not None:
+        time.sleep(0.01)
+
+    body = client.get("/internal/v1/training/runs/run-12345678", headers=HEADERS).json()
+    assert body["status"] == "CANCELLED"
+    assert body["modelVersion"] is None
+    # A cancelled run must never train or register a candidate.
+    assert trained == []
+
+
+def test_a_training_run_cannot_be_cancelled(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    release = threading.Event()
+
+    def fake_build(**kwargs):
+        dataset = Path(kwargs["output_dir"]) / "dsi-20261112000000.csv.gz"
+        dataset.parent.mkdir(parents=True, exist_ok=True)
+        dataset.write_bytes(b"fixture")
+        return dataset
+
+    def slow_run(path, **kwargs):
+        release.wait(timeout=5)
+        return {"version": "model-ind-1", "decision": "REJECT"}
+
+    monkeypatch.setattr(training.build_independent_dataset, "build", fake_build)
+    monkeypatch.setattr(training.train_independent, "run", slow_run)
+
+    try:
+        assert (
+            client.post("/internal/v1/training/runs", json=_payload(), headers=HEADERS).status_code
+            == 202
+        )
+        _wait_status(client, "run-12345678", "TRAINING")
+        cancel = client.post("/internal/v1/training/runs/run-12345678/cancel", headers=HEADERS)
+        assert cancel.status_code == 409
+        assert "cannot be interrupted" in cancel.json()["detail"]
+    finally:
+        release.set()
+
+    assert _wait(client, "run-12345678")["status"] == "COMPLETED"
+
+
+def test_a_finished_run_cannot_be_cancelled(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    _fake_training(monkeypatch)
+    client.post("/internal/v1/training/runs", json=_payload(), headers=HEADERS)
+    assert _wait(client, "run-12345678")["status"] == "COMPLETED"
+
+    cancel = client.post("/internal/v1/training/runs/run-12345678/cancel", headers=HEADERS)
+    assert cancel.status_code == 409
+
+
+def test_a_cancelled_run_is_terminal_and_survives_a_restart(
+    client: TestClient, tmp_path: Path
+):
+    record = {
+        "runId": "run-cancelled01",
+        "family": "independent",
+        "status": "CANCELLED",
+        "stage": "Cancelled by operator",
+        "requestedAt": "2026-11-12T10:00:00+00:00",
+        "completedAt": "2026-11-12T10:00:05+00:00",
+        "seriesCount": 1,
+        "candleCount": 4,
+        "datasetVersion": "dsi-20261112100000",
+        "modelVersion": None,
+        "error": None,
+        "result": None,
+    }
+    path = _record_file(tmp_path, "run-cancelled01")
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(record), encoding="utf-8")
+    training._LOADED_DIR = None
+
+    body = client.get("/internal/v1/training/runs/run-cancelled01", headers=HEADERS).json()
+    assert body["status"] == "CANCELLED"
+    assert body["modelVersion"] is None

@@ -44,14 +44,14 @@ MAX_CANDLES_PER_SERIES = 4000
 MAX_TOTAL_CANDLES = 30000
 MAX_RETAINED_JOBS = 25
 
-TERMINAL = {"COMPLETED", "FAILED"}
+TERMINAL = {"COMPLETED", "FAILED", "CANCELLED"}
 
 INTERRUPTED_ERROR = (
     "The AI engine restarted while this run was in progress, so it did not finish. "
     "Start the run again."
 )
 
-JobStatus = Literal["QUEUED", "BUILDING", "TRAINING", "COMPLETED", "FAILED"]
+JobStatus = Literal["QUEUED", "BUILDING", "TRAINING", "COMPLETED", "FAILED", "CANCELLED"]
 
 
 class CandleSeries(BaseModel):
@@ -119,6 +119,14 @@ _JOBS: dict[str, TrainingJob] = {}
 _ACTIVE: str | None = None
 _LOCK = threading.RLock()
 _LOADED_DIR: str | None = None
+#: Runs an operator asked to cancel. Cancellation is cooperative: it is honoured
+#: at the boundary before training starts, because a running fit cannot be
+#: interrupted and the trainer registers a candidate as a side effect.
+_CANCEL_REQUESTS: set[str] = set()
+
+
+class _RunCancelled(Exception):
+    """Raised inside the worker when a cancel request is honoured."""
 
 
 def _now() -> str:
@@ -186,6 +194,7 @@ def reconcile_interrupted_runs() -> int:
     with _LOCK:
         _JOBS.clear()
         _ACTIVE = None
+        _CANCEL_REQUESTS.clear()
         if directory.is_dir():
             for path in sorted(directory.glob("*.json")):
                 try:
@@ -289,8 +298,11 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
         job.result = {"datasetVersion": job.dataset_version}
         _persist(job)
 
-        job.status = "TRAINING"
-        job.stage = "Training and evaluating a candidate"
+        with _LOCK:
+            if job.run_id in _CANCEL_REQUESTS:
+                raise _RunCancelled()
+            job.status = "TRAINING"
+            job.stage = "Training and evaluating a candidate"
         _persist(job)
         if request.family == "independent":
             training = train_independent.run(
@@ -305,47 +317,71 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
                 horizon=request.horizonBars,
                 seed=request.seed,
             )
-        job.model_version = str(training.get("version")) if training.get("version") else None
-        job.result = {
-            "datasetVersion": job.dataset_version,
-            "modelVersion": job.model_version,
-            "statisticalGatesPassed": training.get("statisticalGatesPassed"),
-            "decision": training.get("decision"),
-            "gates": training.get("gates"),
-            "metrics": training.get("metrics"),
-            "splits": training.get("splits"),
-        }
-        job.status = "COMPLETED"
-        job.stage = (
-            "Candidate registered. Activation remains a separate, audited decision."
-            if job.model_version
-            else "Training finished without registering a model"
-        )
-        _persist(job)
+        # The status flip, completion time and disk write share the reader's
+        # lock: a poller must never see a terminal status before the record
+        # (including completedAt) has been persisted.
+        with _LOCK:
+            job.model_version = (
+                str(training.get("version")) if training.get("version") else None
+            )
+            job.result = {
+                "datasetVersion": job.dataset_version,
+                "modelVersion": job.model_version,
+                "statisticalGatesPassed": training.get("statisticalGatesPassed"),
+                "decision": training.get("decision"),
+                "gates": training.get("gates"),
+                "metrics": training.get("metrics"),
+                "splits": training.get("splits"),
+            }
+            job.status = "COMPLETED"
+            job.stage = (
+                "Candidate registered. Activation remains a separate, audited decision."
+                if job.model_version
+                else "Training finished without registering a model"
+            )
+            job.completed_at = _now()
+            _persist(job)
         logger.info(
             "training run %s completed (dataset=%s model=%s)",
             job.run_id,
             job.dataset_version,
             job.model_version,
         )
+    except _RunCancelled:
+        with _LOCK:
+            job.status = "CANCELLED"
+            job.stage = "Cancelled by operator before training started"
+            job.error = None
+            if job.completed_at is None:
+                job.completed_at = _now()
+            _persist(job)
+        logger.info("training run %s cancelled", job.run_id)
     except SystemExit as error:  # builder and trainer refuse with SystemExit
-        job.status = "FAILED"
-        job.error = str(error) or "Training refused to run"
-        job.stage = "Refused: " + job.error
+        with _LOCK:
+            job.status = "FAILED"
+            job.error = str(error) or "Training refused to run"
+            job.stage = "Refused: " + job.error
+            job.completed_at = _now()
+            _persist(job)
         logger.warning("training run %s refused: %s", job.run_id, job.error)
     except Exception as error:  # noqa: BLE001 - record, never crash the worker
-        job.status = "FAILED"
-        job.error = f"{type(error).__name__}: {error}"
-        job.stage = "Failed"
+        with _LOCK:
+            job.status = "FAILED"
+            job.error = f"{type(error).__name__}: {error}"
+            job.stage = "Failed"
+            job.completed_at = _now()
+            _persist(job)
         logger.exception("training run %s failed", job.run_id)
     finally:
-        job.completed_at = _now()
         shutil.rmtree(exports_dir, ignore_errors=True)
         _set_active(None)
-        try:
-            _persist(job)
-        except OSError as error:
-            logger.warning("could not persist training run %s: %s", job.run_id, error)
+        with _LOCK:
+            if job.completed_at is None:
+                job.completed_at = _now()
+            try:
+                _persist(job)
+            except OSError as error:
+                logger.warning("could not persist training run %s: %s", job.run_id, error)
 
 
 @router.post(
@@ -410,6 +446,43 @@ def training_run(run_id: str) -> dict[str, Any]:
     if job is None:
         raise HTTPException(status_code=404, detail=f"Unknown training run {run_id}")
     return job.as_dict()
+
+
+@router.post(
+    "/internal/v1/training/runs/{run_id}/cancel",
+    dependencies=[Depends(require_service_token)],
+    tags=["training"],
+)
+def cancel_training_run(run_id: str) -> dict[str, Any]:
+    """Cancel a run that has not started training.
+
+    Cancellation is cooperative and only honoured before the fit begins: a
+    running trainer cannot be interrupted and registers a candidate as a side
+    effect, so a TRAINING run is refused rather than silently killed. The status
+    transition and the worker's pre-train check share the same lock, so a run
+    can never be marked CANCELLED after it has started training.
+    """
+    _ensure_loaded()
+    with _LOCK:
+        job = _JOBS.get(run_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Unknown training run {run_id}")
+        if job.status in TERMINAL:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Training run {run_id} already {job.status.lower()}",
+            )
+        if job.status == "TRAINING":
+            raise HTTPException(
+                status_code=409,
+                detail="Training is already running and cannot be interrupted; it will complete or fail",
+            )
+        _CANCEL_REQUESTS.add(run_id)
+        job.status = "CANCELLED"
+        job.stage = "Cancelled by operator"
+        job.completed_at = _now()
+        _persist(job)
+        return job.as_dict()
 
 
 @router.get(

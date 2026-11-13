@@ -163,12 +163,27 @@ def flat_metrics(metrics: dict) -> dict[str, float | str | None]:
         "brier",
         "logLoss",
         "accuracy",
+        "balancedAccuracy",
         "precision",
         "recall",
         "f1",
         "note",
     }
-    return {key: value for key, value in metrics.items() if key in allowed}
+    flat = {key: value for key, value in metrics.items() if key in allowed}
+    # The registry evidence schema admits primitives only, so the confusion
+    # matrix is flattened into four counts rather than passed as a nested dict.
+    matrix = metrics.get("confusionMatrix")
+    if isinstance(matrix, dict):
+        for key, name in (
+            ("tn", "confusionTn"),
+            ("fp", "confusionFp"),
+            ("fn", "confusionFn"),
+            ("tp", "confusionTp"),
+        ):
+            value = matrix.get(key)
+            if isinstance(value, (int, float)):
+                flat[name] = value
+    return flat
 
 
 def slice_diagnostics(

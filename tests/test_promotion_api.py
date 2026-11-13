@@ -175,6 +175,35 @@ def test_successful_activation_and_rollback_record_both_versions(artifacts: Path
     assert [item["toVersion"] for item in registry.latest_history()] == ["new", "old"]
 
 
+def test_activation_loads_the_model_into_inference_and_predictions_reference_the_version(
+    artifacts: Path,
+) -> None:
+    _write(artifacts, [_entry("approved", _artifact(artifacts, "approved"), _gates())])
+    client = TestClient(app)
+    assert client.post(
+        "/internal/models/approved/activate",
+        headers=HEADERS,
+        json={"operator": "admin-1", "reason": "every gate passed"},
+    ).status_code == 200
+
+    # Activation must leave a serving model loaded, not just a registry flag.
+    assert model_service.active is not None
+    assert model_service.active.version == "approved"
+
+    # A fresh load (as after a restart) reads the active version and serves it.
+    reloaded = model_service.load()
+    assert reloaded is not None
+    assert reloaded.version == "approved"
+
+    features = {name: 0.5 for name in FEATURE_NAMES}
+    prediction = reloaded.predict(features)
+    assert prediction is not None
+    assert prediction.model_version == "approved"
+    assert prediction.calibrated is True
+    assert 0.0 <= prediction.value <= 1.0
+    assert prediction.horizon_minutes == 12 * 60
+
+
 def test_an_unloadable_artifact_is_refused_without_moving_the_active_model(
     artifacts: Path,
 ) -> None:

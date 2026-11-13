@@ -120,3 +120,20 @@ def test_feature_schema_mismatch_is_reported_before_horizon_checks():
     ok, reason = active.is_compatible()
     assert ok is False
     assert FEATURE_SCHEMA_VERSION in (reason or "")
+
+
+def test_inference_refuses_artifact_without_calibrator():
+    active = ActiveModel("model-uncalibrated", _artifact(calibrator=None))
+    ok, reason = active.is_compatible()
+    assert ok is False
+    assert "calibrator" in (reason or "")
+    # An active but uncalibrated model must still withhold the probability.
+    assert active.predict({}) is None
+
+
+def test_inference_refuses_artifact_without_calibration_metrics():
+    active = ActiveModel("model-no-metrics", _artifact(metrics={}))
+    ok, reason = active.is_compatible()
+    assert ok is False
+    assert "calibration metrics" in (reason or "")
+    assert active.predict({}) is None

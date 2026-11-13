@@ -57,6 +57,36 @@ def test_set_active_refuses_a_model_that_failed_gates(artifact_dir: Path) -> Non
     assert registry.active_version() is None
 
 
+def test_set_active_refuses_a_model_that_failed_out_of_sample_performance(
+    artifact_dir: Path,
+) -> None:
+    # selectivePrecision and brier are computed on the out-of-sample slice; a
+    # model that fails them must not activate even if every other gate passed.
+    _write(artifact_dir, [_entry("oos-failed", _gates(selectivePrecision=False, brier=False))])
+    with pytest.raises(ValueError, match="selectivePrecision"):
+        registry.set_active("oos-failed")
+    assert registry.active_version() is None
+    assert registry.latest_history() == []
+
+
+def test_set_active_refuses_a_model_that_failed_walk_forward(artifact_dir: Path) -> None:
+    _write(artifact_dir, [_entry("wf-failed", _gates(walkForward=False))])
+    with pytest.raises(ValueError, match="walkForward"):
+        registry.set_active("wf-failed")
+    assert registry.active_version() is None
+    assert registry.latest_history() == []
+
+
+def test_set_active_refuses_a_model_that_failed_walk_forward_stability(
+    artifact_dir: Path,
+) -> None:
+    _write(artifact_dir, [_entry("wf-unstable", _gates(walkForwardStability=False))])
+    with pytest.raises(ValueError, match="walkForwardStability"):
+        registry.set_active("wf-unstable")
+    assert registry.active_version() is None
+    assert registry.latest_history() == []
+
+
 def test_set_active_refuses_a_model_without_recorded_gates(artifact_dir: Path) -> None:
     _write(artifact_dir, [_entry("untested", None)])
     with pytest.raises(ValueError, match="no promotion evaluation"):
