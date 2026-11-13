@@ -166,9 +166,10 @@ def _derive_levels(
     risk = abs(entry_ref - stop)
     if risk <= 0:
         return None
+    first_r, second_r = strategy.targetRMultiples
     targets = [
-        entry_ref + 2.0 * risk if direction == Direction.BUY else entry_ref - 2.0 * risk,
-        entry_ref + 3.2 * risk if direction == Direction.BUY else entry_ref - 3.2 * risk,
+        entry_ref + first_r * risk if direction == Direction.BUY else entry_ref - first_r * risk,
+        entry_ref + second_r * risk if direction == Direction.BUY else entry_ref - second_r * risk,
     ]
     reward_risk = abs(targets[0] - entry_ref) / risk
     expires_at = last_time + timedelta(
@@ -361,7 +362,7 @@ def generate(
     choch = _last_event(structure.events, ("CHOCH", "MSS"), 10, last_index)
     if choch is not None:
         direction = Direction.BUY if choch.direction == "bullish" else Direction.SELL
-        zone = _select_zone(structure, direction, close, atr, max_distance_atr=2.5)
+        zone = _select_zone(structure, direction, close, atr, max_distance_atr=strategy.entryMaxDistanceAtr)
         if zone is not None:
             add(
                 _derive_levels(
@@ -403,7 +404,7 @@ def generate(
             and last_index - block.structure_index <= 30
         ]
         if blocks:
-            zone = _select_zone(structure, direction, close, atr, max_distance_atr=2.5)
+            zone = _select_zone(structure, direction, close, atr, max_distance_atr=strategy.entryMaxDistanceAtr)
             if zone is not None and zone.source == "order_block":
                 add(
                     _derive_levels(
@@ -415,7 +416,7 @@ def generate(
     # 5. FVG retracement ------------------------------------------------------
     if structure.trend in ("bullish", "bearish"):
         direction = Direction.BUY if structure.trend == "bullish" else Direction.SELL
-        zone = _select_zone(structure, direction, close, atr, max_distance_atr=2.5)
+        zone = _select_zone(structure, direction, close, atr, max_distance_atr=strategy.entryMaxDistanceAtr)
         if zone is not None and zone.source == "fvg":
             add(
                 _derive_levels(

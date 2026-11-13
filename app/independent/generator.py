@@ -32,6 +32,7 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
+from app.config import DEFAULT_INDEPENDENT_TARGET_R_MULTIPLES, get_settings
 from app.data.schemas import (
     DataQuality,
     IndependentDecisionOut,
@@ -65,7 +66,7 @@ STOP_FLOOR_ATR = 0.60
 STOP_CEILING_ATR = 2.50
 STOP_BUFFER_ATR = 0.15
 DEFAULT_STOP_ATR = 1.20
-TARGET_R_MULTIPLES: tuple[float, ...] = (2.0, 3.0)
+TARGET_R_MULTIPLES: tuple[float, ...] = DEFAULT_INDEPENDENT_TARGET_R_MULTIPLES
 MAX_HORIZON_BARS = 200
 ENTRY_ZONE_ATR = 0.10
 
@@ -545,7 +546,8 @@ def decide_independent(
         )
 
     sign = 1.0 if direction == "BUY" else -1.0
-    targets = [last_close + sign * multiple * risk for multiple in TARGET_R_MULTIPLES]
+    target_multiples = get_settings().independent_target_r_multiples
+    targets = [last_close + sign * multiple * risk for multiple in target_multiples]
     expected_move = abs(targets[-1] - last_close)
     horizon_bars = _clamp(
         int(math.ceil(expected_move / atr_value)) if atr_value > 0 else 1,
@@ -568,7 +570,7 @@ def decide_independent(
         },
         stopLoss=_format(pair, stop),
         takeProfits=[_format(pair, target) for target in targets],
-        rewardRisk=f"{TARGET_R_MULTIPLES[0]:.2f}",
+        rewardRisk=f"{target_multiples[0]:.2f}",
         holdingHorizonBars=int(horizon_bars),
         holdingHorizonMinutes=int(horizon_minutes),
         expiresAt=expires_at,

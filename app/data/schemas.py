@@ -7,6 +7,7 @@ inside the analysis code, never at the boundary.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Annotated, Any, Literal
@@ -94,6 +95,23 @@ class StrategyConfig(BaseModel):
     maxSpreadPips: float = Field(ge=0, le=100)
     setupTypes: list[SetupType]
     minProbability: float | None = Field(default=None, ge=0, le=1)
+    #: First and second target R-multiples. The default preserves the historical
+    #: 2.0R / 3.2R technique targets; payloads that omit it behave exactly as before.
+    targetRMultiples: list[float] = Field(default_factory=lambda: [2.0, 3.2])
+    #: Maximum entry-zone distance in ATR for retracement setups (CHOCH, order
+    #: block, FVG). The default preserves the historical 2.5 ATR gate.
+    entryMaxDistanceAtr: float = Field(default=2.5, gt=0, le=20)
+
+    @field_validator("targetRMultiples")
+    @classmethod
+    def _two_ascending_targets(cls, value: list[float]) -> list[float]:
+        if len(value) != 2:
+            raise ValueError("targetRMultiples must contain exactly two R-multiples")
+        if any(not math.isfinite(item) or item <= 0 for item in value):
+            raise ValueError("targetRMultiples must be positive and finite")
+        if value[1] <= value[0]:
+            raise ValueError("the second target R-multiple must exceed the first")
+        return value
 
 
 class AnalysisContext(BaseModel):

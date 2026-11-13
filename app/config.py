@@ -33,6 +33,24 @@ STALE_AFTER_MINUTES: dict[str, int] = {
 #: Maximum number of bars used by analysis, per timeframe.
 MAX_BARS = 1500
 
+#: Historical independent target R-multiples. The environment may override them
+#: but the default preserves the behaviour every existing artifact was built with.
+DEFAULT_INDEPENDENT_TARGET_R_MULTIPLES: tuple[float, float] = (2.0, 3.0)
+
+
+def _parse_r_multiples(raw: str) -> tuple[float, float]:
+    """Parse two positive, ascending R-multiples from a comma-separated string."""
+    parts = [part.strip() for part in raw.split(",")]
+    if len(parts) != 2:
+        raise ValueError("INDEPENDENT_TARGET_R_MULTIPLES must contain exactly two values")
+    try:
+        first, second = (float(part) for part in parts)
+    except ValueError as exc:
+        raise ValueError("INDEPENDENT_TARGET_R_MULTIPLES must be numeric") from exc
+    if first <= 0 or second <= 0 or second <= first:
+        raise ValueError("INDEPENDENT_TARGET_R_MULTIPLES must be positive and ascending")
+    return (first, second)
+
 
 def _load_dotenv(path: Path) -> None:
     """Minimal .env loader (keeps the dependency footprint small)."""
@@ -64,6 +82,7 @@ class Settings:
     train_horizon_bars: int
     train_min_samples: int
     train_min_decisive: int
+    independent_target_r_multiples: tuple[float, float]
 
 
 @lru_cache(maxsize=1)
@@ -87,4 +106,7 @@ def get_settings() -> Settings:
         train_horizon_bars=int(os.getenv("TRAIN_HORIZON_BARS", "12")),
         train_min_samples=int(os.getenv("TRAIN_MIN_SAMPLES", "60")),
         train_min_decisive=int(os.getenv("TRAIN_MIN_DECISIVE", "60")),
+        independent_target_r_multiples=_parse_r_multiples(
+            os.getenv("INDEPENDENT_TARGET_R_MULTIPLES", "2.0,3.0")
+        ),
     )
