@@ -32,7 +32,14 @@ from pydantic import BaseModel, Field
 
 from app.api.analysis import require_service_token
 from app.config import get_settings
-from training import build_dataset, build_independent_dataset, train, train_independent
+from app.independent.execution import EXECUTION_ASSUMPTIONS_VERSION
+from training import (
+    build_dataset,
+    build_independent_dataset,
+    build_live_paper_dataset,
+    train,
+    train_independent,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -42,6 +49,7 @@ router = APIRouter()
 MAX_SERIES = 8
 MAX_CANDLES_PER_SERIES = 4000
 MAX_TOTAL_CANDLES = 30000
+MAX_OBSERVATIONS = 30000
 MAX_RETAINED_JOBS = 25
 
 TERMINAL = {"COMPLETED", "FAILED", "CANCELLED"}
@@ -71,7 +79,10 @@ class TrainingRunRequest(BaseModel):
     # plain token; the backend always sends a UUID.
     runId: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
     family: Literal["independent", "technique"] = "independent"
-    series: list[CandleSeries] = Field(min_length=1, max_length=MAX_SERIES)
+    source: Literal["replay", "live_paper"] = "replay"
+    series: list[CandleSeries] = Field(default_factory=list, max_length=MAX_SERIES)
+    observations: list[dict[str, Any]] = Field(default_factory=list, max_length=MAX_OBSERVATIONS)
+    executionAssumptionsVersion: str | None = Field(default=None, max_length=64)
     timeframes: list[str] = Field(default_factory=list)
     stride: int = Field(default=1, ge=1, le=20)
     maxBars: int = Field(default=0, ge=0, le=5000)
@@ -259,6 +270,17 @@ def _write_exports(request: TrainingRunRequest, directory: Path) -> int:
     return total
 
 
+def _write_observations(request: TrainingRunRequest, directory: Path) -> int:
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "observations": request.observations,
+        "executionAssumptionsVersion": request.executionAssumptionsVersion,
+        "exportedAt": _now(),
+    }
+    (directory / "observations-00.json").write_text(json.dumps(payload), encoding="utf-8")
+    return len(request.observations)
+
+
 def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -> None:
     settings = get_settings()
     try:
@@ -266,10 +288,20 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
         job.stage = "Building a labelled dataset from the supplied candles"
         job.started_at = _now()
         _persist(job)
-        candle_count = _write_exports(request, exports_dir)
-        job.candle_count = candle_count
 
-        if request.family == "independent":
+        if request.source == "live_paper":
+            job.stage = "Building a labelled dataset from stored live-paper observations"
+            observation_count = _write_observations(request, exports_dir)
+            job.candle_count = observation_count
+            dataset_path = build_live_paper_dataset.build(
+                exports_dir,
+                settings.artifact_dir / "datasets",
+                execution_assumptions_version=request.executionAssumptionsVersion
+                or EXECUTION_ASSUMPTIONS_VERSION,
+            )
+        elif request.family == "independent":
+            candle_count = _write_exports(request, exports_dir)
+            job.candle_count = candle_count
             dataset_path = build_independent_dataset.build(
                 exports_dir=exports_dir,
                 output_dir=settings.artifact_dir / "datasets",
@@ -280,6 +312,8 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
                 warmup=request.warmup,
             )
         else:
+            candle_count = _write_exports(request, exports_dir)
+            job.candle_count = candle_count
             dataset_path = build_dataset.build(
                 exports_dir=exports_dir,
                 output_dir=settings.artifact_dir / "datasets",
@@ -391,14 +425,30 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
     status_code=202,
 )
 def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
-    total = sum(len(series.candles) for series in request.series)
-    if total == 0:
-        raise HTTPException(status_code=400, detail="No candles were supplied for training")
-    if total > MAX_TOTAL_CANDLES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"{total} candles exceed the {MAX_TOTAL_CANDLES}-candle limit for one run",
-        )
+    if request.source == "live_paper":
+        if request.family != "independent":
+            raise HTTPException(
+                status_code=400, detail="Live-paper training is independent-family only"
+            )
+        if not request.observations:
+            raise HTTPException(
+                status_code=400, detail="No stored observations were supplied for training"
+            )
+        if len(request.observations) > MAX_OBSERVATIONS:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{len(request.observations)} observations exceed the {MAX_OBSERVATIONS} limit",
+            )
+        total = len(request.observations)
+    else:
+        total = sum(len(series.candles) for series in request.series)
+        if total == 0:
+            raise HTTPException(status_code=400, detail="No candles were supplied for training")
+        if total > MAX_TOTAL_CANDLES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"{total} candles exceed the {MAX_TOTAL_CANDLES}-candle limit for one run",
+            )
     _ensure_loaded()
     with _LOCK:
         existing = _JOBS.get(request.runId)
