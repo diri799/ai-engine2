@@ -83,6 +83,13 @@ class Settings:
     train_min_samples: int
     train_min_decisive: int
     independent_target_r_multiples: tuple[float, float]
+    # Execution-cost defaults mirrored from backend config/env.ts (paper-exec-1.0.0).
+    paper_spread_pips: float
+    paper_slippage_pips: float
+    paper_commission_per_lot: float
+    paper_swap_per_day: float
+    paper_lot_size: float
+    execution_assumptions_version: str
 
 
 @lru_cache(maxsize=1)
@@ -108,5 +115,13 @@ def get_settings() -> Settings:
         train_min_decisive=int(os.getenv("TRAIN_MIN_DECISIVE", "60")),
         independent_target_r_multiples=_parse_r_multiples(
             os.getenv("INDEPENDENT_TARGET_R_MULTIPLES", "2.0,3.0")
+        ),
+        paper_spread_pips=float(os.getenv("PAPER_SPREAD_PIPS", "2.0")),
+        paper_slippage_pips=float(os.getenv("PAPER_SLIPPAGE_PIPS", "0.5")),
+        paper_commission_per_lot=float(os.getenv("PAPER_COMMISSION_PER_LOT", "7.0")),
+        paper_swap_per_day=float(os.getenv("PAPER_SWAP_PER_DAY", "0.0")),
+        paper_lot_size=float(os.getenv("PAPER_LOT_SIZE", "100000")),
+        execution_assumptions_version=os.getenv(
+            "EXECUTION_ASSUMPTIONS_VERSION", "paper-exec-1.0.0"
         ),
     )
