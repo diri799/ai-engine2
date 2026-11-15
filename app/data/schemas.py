@@ -450,6 +450,8 @@ class ModelArtifactInfo(BaseModel):
     timeframes: list[str] = Field(default_factory=list)
     modelFamily: str | None = None
     predictionSource: str | None = None
+    evidenceSource: str | None = None
+    executionAssumptionsVersion: str | None = None
     promotionGates: dict[str, bool | str] | None = None
     activationBlocked: bool | None = None
     activationBlockedReason: str | None = None
@@ -473,6 +475,8 @@ class DatasetInfo(BaseModel):
     strategyVersion: str | None = None
     modelFamily: str | None = None
     predictionSource: str | None = None
+    evidenceSource: str | None = None
+    executionAssumptionsVersion: str | None = None
     qualityChecks: dict[str, Any] | None = None
     exclusions: dict[str, Any] | None = None
     validatedAt: str | None = None
