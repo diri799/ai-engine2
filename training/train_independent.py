@@ -44,6 +44,7 @@ from training.independent_gates import (
 )
 from training.train import (
     ALGORITHMS,
+    MIN_IMPROVEMENT,
     MIN_TEST_SAMPLES,
     SLICE_MIN_SAMPLES,
     fit_estimator,
@@ -209,6 +210,20 @@ def run(
         # The live generator has no reviewed inference path for an artifact.
         activation_supported=False,
     )
+    # Family-scoped incumbent comparison (mirrors training.train). Only an
+    # active *independent* model is a valid baseline; while activation is
+    # blocked there is none, so beatsActive passes trivially until Stage 3.
+    active_version = registry.active_version()
+    active_entry = registry.find_model(active_version) if active_version else None
+    active_auc = None
+    if active_entry and active_entry.get("modelFamily") == "independent":
+        value = active_entry.get("metrics", {}).get("rocAuc")
+        active_auc = float(value) if isinstance(value, (int, float)) else None
+    auc = metrics.get("rocAuc")
+    gates["beatsActive"] = isinstance(auc, float) and (
+        active_auc is None or auc >= active_auc + MIN_IMPROVEMENT
+    )
+    gates["all"] = all(value for key, value in gates.items() if key != "all")
     statistical_ok = statistical_gates_passed(gates)
     skill = brier_skill_score(metrics.get("brier"), metrics.get("baseRate"))
 
@@ -216,6 +231,8 @@ def run(
     model_dir = settings.artifact_dir / "models"
     model_dir.mkdir(parents=True, exist_ok=True)
     artifact_path = model_dir / f"{version}.joblib"
+    evidence_source = meta.get("evidenceSource", "HISTORICAL_BACKTEST")
+    execution_assumptions_version = meta.get("executionAssumptionsVersion")
 
     artifact_metrics = {
         **flat_metrics(metrics),
@@ -263,6 +280,8 @@ def run(
         "promotionGates": gates,
         "model_family": "independent",
         "prediction_source": "INDEPENDENT_AI",
+        "evidence_source": evidence_source,
+        "execution_assumptions_version": execution_assumptions_version,
         "activation_blocked": True,
         "activation_blocked_reason": ACTIVATION_BLOCK,
     }
@@ -279,6 +298,7 @@ def run(
             "featureSchemaVersion": FEATURE_SCHEMA,
             "datasetVersion": dataset_version,
             "modelVersion": version,
+            "evidenceSource": evidence_source,
         }
 
     evaluations = [
@@ -340,6 +360,7 @@ def run(
         "generatedAt": datetime.now(timezone.utc).isoformat(),
         "dataset": {
             "version": meta.get("version", dataset_path.stem),
+            "evidenceSource": evidence_source,
             "checksum": artifact["dataset_checksum"],
             "sampleCount": int(meta.get("sampleCount", len(frame))),
             "usedSampleCount": int(len(frame)),
@@ -423,6 +444,8 @@ def run(
             "promotionGates": gates,
             "modelFamily": "independent",
             "predictionSource": "INDEPENDENT_AI",
+            "evidenceSource": evidence_source,
+            "executionAssumptionsVersion": execution_assumptions_version,
             "activationBlocked": True,
             "activationBlockedReason": ACTIVATION_BLOCK,
         }

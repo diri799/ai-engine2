@@ -1,0 +1,126 @@
+"""Stage 2: independent trainer records beatsActive and evidence provenance.
+
+The replay builder must tag its output HISTORICAL_BACKTEST; the observation-fed
+path tags LIVE_PAPER_TRADE. The trainer propagates the dataset's evidenceSource
+and executionAssumptionsVersion into the artifact, evaluations and registry, and
+adds a family-scoped beatsActive gate while activation stays blocked.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from app.config import get_settings
+from app.evaluation.dataset_quality import assess_dataset_quality
+from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA
+from app.models import registry
+from training.common import dataset_checksum
+from training.train_independent import run
+
+START = pd.Timestamp("2026-01-05T00:00:00+00:00")
+
+
+@pytest.fixture
+def artifact_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    target = tmp_path / "artifacts"
+    target.mkdir()
+    monkeypatch.setenv("ARTIFACT_DIR", str(target))
+    get_settings.cache_clear()
+    yield target
+    get_settings.cache_clear()
+
+
+def _dataset(root: Path, *, evidence_source: str = "LIVE_PAPER_TRADE") -> Path:
+    rows: list[dict[str, object]] = []
+    for index in range(240):
+        label = 1 if (index * 37) % 100 < 50 else 0
+        row: dict[str, object] = {
+            "pair": "EUR/USD",
+            "timeframe": "1h",
+            "signalTime": (START + pd.Timedelta(hours=index)).isoformat(),
+            "horizonBars": 12,
+            "horizonMinutes": 720,
+            "label": label,
+        }
+        for position, feature in enumerate(FEATURE_NAMES):
+            if feature == "ret_1":
+                row[feature] = 0.01 if label else -0.01
+            else:
+                row[feature] = ((index * 31 + position * 17) % 97) / 97.0 - 0.5
+        rows.append(row)
+
+    datasets = root / "datasets"
+    datasets.mkdir(parents=True, exist_ok=True)
+    path = datasets / "dsi-fixture.csv.gz"
+    frame = pd.DataFrame(rows)
+    frame.to_csv(path, index=False)
+
+    label_counts = {str(k): int(v) for k, v in frame["label"].value_counts().items()}
+    exclusions = {"total": 0, "byReason": {"fixture_filtered": 0}}
+    quality = assess_dataset_quality(
+        frame,
+        feature_names=FEATURE_NAMES,
+        dataset_feature_schema=FEATURE_SCHEMA,
+        served_feature_schema=FEATURE_SCHEMA,
+        label_counts=label_counts,
+        exclusions=exclusions,
+        min_samples=60,
+        min_decisive=60,
+        duplicate_keys=("pair", "timeframe", "signalTime"),
+    )
+    path.with_suffix("").with_suffix(".meta.json").write_text(
+        json.dumps(
+            {
+                "version": "dsi-fixture",
+                "modelFamily": "independent",
+                "predictionSource": "INDEPENDENT_AI",
+                "evidenceSource": evidence_source,
+                "executionAssumptionsVersion": "paper-exec-1.0.0",
+                "featureSchemaVersion": FEATURE_SCHEMA,
+                "sampleCount": 240,
+                "decisiveCount": quality["decisiveCount"],
+                "labelCounts": label_counts,
+                "checksum": dataset_checksum(path),
+                "exclusions": exclusions,
+                "qualityChecks": quality,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_trainer_adds_beats_active_and_propagates_evidence(artifact_dir: Path) -> None:
+    path = _dataset(artifact_dir)
+    result = run(path, model_type="logistic", horizon=12)
+    assert "beatsActive" in result["gates"]
+    # No active independent model exists -> beatsActive passes trivially.
+    assert result["gates"]["beatsActive"] is True
+    # Activation stays blocked (Stage 3).
+    assert result["gates"]["activationSupported"] is False
+    assert result["decision"]["activationBlocked"] is True
+    entry = registry.find_model(result["version"])
+    assert entry is not None
+    assert entry["evidenceSource"] == "LIVE_PAPER_TRADE"
+    assert entry["executionAssumptionsVersion"] == "paper-exec-1.0.0"
+    assert entry["activationBlocked"] is True
+    for evaluation in entry["evaluations"]:
+        assert evaluation["metrics"]["evidenceSource"] == "LIVE_PAPER_TRADE"
+
+
+def test_required_gates_includes_beats_active_for_independent() -> None:
+    model = {"modelFamily": "independent", "promotionGates": {"all": False}}
+    gates = registry.required_gates(model)
+    assert "beatsActive" in gates
+    assert "activationSupported" in gates
+    # No duplicate gate names.
+    assert len(gates) == len(set(gates))
+
+
+def test_replay_builder_tags_historical_backtest() -> None:
+    import training.build_independent_dataset as replay
+    assert replay.EVIDENCE_SOURCE == "HISTORICAL_BACKTEST"

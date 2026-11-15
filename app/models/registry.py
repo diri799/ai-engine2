@@ -150,15 +150,18 @@ REQUIRED_GATES: tuple[str, ...] = (
     "walkForward",
     "walkForwardStability",
     "sliceIntegrity",
+    "beatsActive",
     "activationSupported",
 )
 
 
 def required_gates(model: dict[str, Any]) -> tuple[str, ...]:
-    """Gate names a model of this family must record as passed."""
-    if model.get("modelFamily") == "independent":
-        return REQUIRED_GATES
-    return (*REQUIRED_GATES, "beatsActive")
+    """Gate names a model of this family must record as passed.
+
+    Both families now require beatsActive; the independent trainer records it
+    family-scoped (only an active independent model is a valid incumbent).
+    """
+    return REQUIRED_GATES
 
 
 def promotion_blockers(model: dict[str, Any]) -> list[str]:

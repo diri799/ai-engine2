@@ -49,6 +49,7 @@ from app.evaluation.dataset_quality import assess_dataset_quality
 from app.features.indicators import add_indicators, session_for
 from app.features.market_structure import analyse
 from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA, MIN_BARS, REQUIRED_FEATURES
+from app.independent.evidence_policy import EVIDENCE_POLICY_VERSION
 from app.independent.generator import MODEL_VERSION, decide_independent
 from app.independent.labels import label_independent_trade
 from app.models import registry
@@ -70,6 +71,9 @@ LABEL_DEFINITION = (
     "touches are excluded. NO_TRADE decisions carry no label. Spread, slippage "
     "and commission are not modelled in labels."
 )
+
+#: Replay resamples historical candles; it is research-only evidence (Fork B).
+EVIDENCE_SOURCE = "HISTORICAL_BACKTEST"
 
 
 def _enrich(frame: pd.DataFrame) -> pd.DataFrame:
@@ -383,6 +387,8 @@ def build(
         else str(path),
         "modelFamily": "independent",
         "predictionSource": "INDEPENDENT_AI",
+        "evidenceSource": EVIDENCE_SOURCE,
+        "evidencePolicyVersion": EVIDENCE_POLICY_VERSION,
         "modelVersionBasis": MODEL_VERSION,
         "sampleCount": int(len(dataset)),
         "decisiveCount": quality["decisiveCount"],
@@ -452,6 +458,7 @@ def build(
             "modelVersionBasis": MODEL_VERSION,
             "modelFamily": "independent",
             "predictionSource": "INDEPENDENT_AI",
+            "evidenceSource": EVIDENCE_SOURCE,
             "checksum": meta["checksum"],
             "createdAt": meta["createdAt"],
             "qualityChecks": quality,
