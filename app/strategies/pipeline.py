@@ -257,6 +257,7 @@ def run_analysis(request: AnalysisRequest) -> AnalysisResponse:
         max_spread_pips=request.strategy.maxSpreadPips,
         spread_pips=spread,
         policy=load_policy(),
+        active_model=model_service.active_independent,
     )
     chosen = decision.candidate if decision.traded else None
 

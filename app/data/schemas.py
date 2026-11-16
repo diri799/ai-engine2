@@ -361,9 +361,9 @@ class IndependentLevelsOut(BaseModel):
 class IndependentDecisionOut(BaseModel):
     """An independently generated trade decision.
 
-    This is not a rule signal and not a calibrated probability. ``calibrated``
-    is always false and ``experimental`` is always true until a model passes
-    the existing promotion gates; the level fields are independently derived
+    This is not a rule signal. ``calibrated`` is true only when a promoted
+    independent model supplied the probability; otherwise the decision is
+    experimental and uncalibrated. The level fields are independently derived
     from volatility and structure, never copied from SMC zones.
     """
 
@@ -372,8 +372,10 @@ class IndependentDecisionOut(BaseModel):
     action: Literal["BUY", "SELL", "WAIT", "NO_TRADE"]
     direction: Literal["BUY", "SELL", "NONE"]
     confidence: float = Field(ge=0, le=1)
-    calibrated: Literal[False] = False
-    experimental: Literal[True] = True
+    calibrated: bool = False
+    experimental: bool = True
+    probability: float | None = Field(default=None, ge=0, le=1)
+    probabilityHorizonMinutes: int | None = Field(default=None, gt=0)
     modelVersion: str | None = None
     #: Version of the learned decision policy that produced this prediction.
     policyVersion: str | None = None

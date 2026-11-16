@@ -171,6 +171,7 @@ def test_no_active_model_keeps_rule_based_decisions_and_withholds_probability(
 
     class NoModelService:
         active = None
+        active_independent = None
 
         def load(self):
             return None

@@ -375,7 +375,8 @@ def test_independent_never_claims_a_calibrated_probability():
     assert independent.calibrated is False
     assert independent.experimental is True
     dumped = independent.model_dump(mode="json")
-    assert "probability" not in dumped
+    assert dumped["probability"] is None
+    assert dumped["probabilityHorizonMinutes"] is None
     assert any("uncalibrated" in note.lower() for note in independent.limitations)
 
 

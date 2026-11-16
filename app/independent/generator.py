@@ -45,9 +45,15 @@ from app.engines.base import EngineAssessment
 from app.engines.regime_engine import RegimeIntelligence
 from app.features.indicators import format_price
 from app.features.market_structure import MarketStructure
-from app.independent.features import FEATURE_SCHEMA, IndependentFeatures, extract_features
+from app.independent.features import (
+    FEATURE_SCHEMA,
+    REQUIRED_FEATURES,
+    IndependentFeatures,
+    extract_features,
+)
 from app.independent.policy import DEFAULT_POLICY, IndependentPolicy
 from app.independent.reading import MarketNarrative, build_narrative, direction_score
+from app.models.inference import ActiveModel
 
 #: Identifies the transparent scoring model. It is not a trained artifact.
 MODEL_VERSION = "independent-transparent-1.0.0"
@@ -141,6 +147,7 @@ def _prediction_id(
     action: str,
     timestamp: datetime,
     detail: str,
+    model_version: str | None = None,
 ) -> str:
     raw = "|".join(
         [
@@ -151,7 +158,7 @@ def _prediction_id(
             action,
             timestamp.astimezone().isoformat(),
             FEATURE_SCHEMA,
-            MODEL_VERSION,
+            model_version or MODEL_VERSION,
             detail,
         ]
     )
@@ -181,6 +188,10 @@ class IndependentDecision:
     policy_version: str
     feature_quality: dict[str, str] = field(default_factory=dict)
     feature_metadata: dict[str, object] = field(default_factory=dict)
+    probability: float | None = None
+    probability_horizon_minutes: int | None = None
+    model_version: str | None = None
+    calibrated: bool = False
 
     def as_dict(self) -> IndependentDecisionOut:
         return IndependentDecisionOut(
@@ -188,7 +199,11 @@ class IndependentDecision:
             action=self.action,  # type: ignore[arg-type]
             direction=self.direction,  # type: ignore[arg-type]
             confidence=round(self.confidence, 4),
-            modelVersion=MODEL_VERSION,
+            calibrated=self.calibrated,
+            experimental=not self.calibrated,
+            probability=self.probability,
+            probabilityHorizonMinutes=self.probability_horizon_minutes,
+            modelVersion=self.model_version or MODEL_VERSION,
             bias=round(self.bias, 4),
             agreement=round(self.agreement, 4),
             engines=list(self.engines),
@@ -229,7 +244,17 @@ class IndependentDecision:
         )
 
 
-def _limitations() -> list[str]:
+def _limitations(calibrated: bool = False) -> list[str]:
+    if calibrated:
+        return [
+            "A validated independent model supplies the calibrated probability; "
+            "the confidence value remains a separate, uncalibrated ranking score.",
+            "The probability is an out-of-sample estimate for the model's horizon, "
+            "not a guarantee; the model can only rank or withhold, never override filters.",
+            "Entry, stop and targets are derived from price, ATR and confirmed swings, "
+            "not from SMC or indicator rules.",
+            "Analysis only: no orders are placed and no broker execution occurs.",
+        ]
     return [
         "The independent model is a fixed, transparent scoring model. It has not "
         "been validated out of sample and is experimental.",
@@ -291,6 +316,7 @@ def decide_independent(
     max_spread_pips: float,
     spread_pips: float | None,
     policy: IndependentPolicy | None = None,
+    active_model: ActiveModel | None = None,
 ) -> IndependentDecision:
     policy = policy or DEFAULT_POLICY
     min_bias = max(MIN_BIAS, policy.min_bias)
@@ -576,14 +602,79 @@ def decide_independent(
         expiresAt=expires_at,
     )
 
+    probability: float | None = None
+    probability_horizon: int | None = None
+    model_version: str | None = None
+    calibrated = False
+    if (
+        active_model is not None
+        and active_model.model_family == "independent"
+        and features.ready
+        and all(features.quality.get(name) == "computed" for name in REQUIRED_FEATURES)
+        and active_model.timeframes == [timeframe.value]
+    ):
+        prediction = active_model.predict(features.values)
+        if prediction is not None:
+            probability = prediction.value
+            probability_horizon = prediction.horizon_minutes
+            model_version = prediction.model_version
+            calibrated = True
+            if probability < active_model.decision_threshold:
+                reasons.append(
+                    f"Calibrated probability {probability:.2f} from model {model_version} "
+                    f"is below the decision threshold {active_model.decision_threshold:.2f}; "
+                    "the trade is withheld."
+                )
+                prediction_id = _prediction_id(
+                    request_id, pair, timeframe, "WAIT", data_timestamp,
+                    "model-withheld", model_version=model_version,
+                )
+                return IndependentDecision(
+                    prediction_id=prediction_id,
+                    action="WAIT",
+                    direction=direction,
+                    confidence=confidence,
+                    bias=bias,
+                    agreement=agreement,
+                    engines=engine_names,
+                    regime=regime.label,
+                    narrative=narrative,
+                    levels=None,
+                    reasons=reasons,
+                    contradictions=contradictions,
+                    vetoes=[
+                        f"Calibrated probability {probability:.2f} is below the model's "
+                        f"decision threshold {active_model.decision_threshold:.2f}."
+                    ],
+                    invalidation=list(narrative.invalidation),
+                    supporting=supporting,
+                    features=features.values,
+                    feature_quality=dict(features.quality),
+                    feature_metadata=dict(features.metadata),
+                    data_timestamp=data_timestamp,
+                    limitations=_limitations(calibrated=True),
+                    policy_version=policy.version,
+                    probability=probability,
+                    probability_horizon_minutes=probability_horizon,
+                    model_version=model_version,
+                    calibrated=True,
+                )
+
     reasons.append(
         f"Independent {direction} at {_format(pair, last_close)} with stop "
         f"{_format(pair, stop)} ({risk / atr_value:.2f} ATR from the {stop_basis}) "
         f"and targets {', '.join(_format(pair, target) for target in targets)}."
     )
-    reasons.append(
-        f"Uncalibrated confidence {confidence:.2f}; this is not a win probability."
-    )
+    if calibrated:
+        reasons.append(
+            f"Calibrated probability {probability:.2f} from model {model_version} "
+            f"(horizon {probability_horizon} minutes); confidence {confidence:.2f} "
+            "remains an uncalibrated score."
+        )
+    else:
+        reasons.append(
+            f"Uncalibrated confidence {confidence:.2f}; this is not a win probability."
+        )
     invalidation = [
         f"A completed close beyond the stop at {_format(pair, stop)} invalidates the trade.",
         *narrative.invalidation,
@@ -601,6 +692,7 @@ def decide_independent(
                 *(_format(pair, target) for target in targets),
             ]
         ),
+        model_version=model_version,
     )
     return IndependentDecision(
         prediction_id=prediction_id,
@@ -622,6 +714,10 @@ def decide_independent(
         feature_quality=dict(features.quality),
         feature_metadata=dict(features.metadata),
         data_timestamp=data_timestamp,
-        limitations=_limitations(),
+        limitations=_limitations(calibrated=calibrated),
         policy_version=policy.version,
+        probability=probability,
+        probability_horizon_minutes=probability_horizon,
+        model_version=model_version,
+        calibrated=calibrated,
     )
