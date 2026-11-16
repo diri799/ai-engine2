@@ -30,10 +30,14 @@ def artifacts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     get_settings.cache_clear()
     model_service._active = None
     model_service._error = None
+    model_service._active_independent = None
+    model_service._independent_error = None
     model_service._loaded = False
     yield target
     model_service._active = None
     model_service._error = None
+    model_service._active_independent = None
+    model_service._independent_error = None
     model_service._loaded = False
     get_settings.cache_clear()
 
