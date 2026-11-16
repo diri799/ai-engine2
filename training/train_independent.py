@@ -2,9 +2,10 @@
 
 This trainer cannot promote. It reuses the existing chronological evaluation,
 calibration and promotion gates from ``training.train``, but registers the
-artifact as a candidate of the independent model family only. Activation stays
-blocked because the live independent generator does not consume a trained
-artifact yet; enabling that is a separate, reviewed change.
+artifact as a candidate of the independent model family only. Activation is
+decided by the gated activation path; a candidate is servable only when it has
+exactly one training timeframe, a positive horizon, a fitted calibrator and
+recorded calibration metrics.
 
 Usage:
     ./.venv/bin/python -m training.train_independent \
@@ -58,13 +59,15 @@ from training.train import (
 )
 
 ACTIVATION_BLOCK = (
-    "Independent model candidates cannot be activated: the live independent "
-    "generator still uses the transparent rule set, so adopting a trained "
-    "artifact would change behaviour without an inference review."
+    "Independent model artifact is not servable: the reviewed inference path "
+    "requires exactly one training timeframe, a positive horizon, a fitted "
+    "calibrator and recorded calibration metrics."
 )
 
 
-def independent_decision_reason(statistical_ok: bool, blockers: list[str]) -> str:
+def independent_decision_reason(
+    statistical_ok: bool, blockers: list[str], activation_supported: bool = True
+) -> str:
     if not statistical_ok:
         return (
             "One or more statistical gates failed; the candidate needs a richer "
@@ -72,12 +75,17 @@ def independent_decision_reason(statistical_ok: bool, blockers: list[str]) -> st
         )
     if blockers:
         return (
-            "Every statistical gate passed, but review blockers remain; activation "
-            "is still impossible until the independent inference path exists."
+            "Every statistical gate passed, but review blockers remain; the candidate "
+            "cannot be promoted until they are resolved."
+        )
+    if not activation_supported:
+        return (
+            "Every statistical gate passed, but the artifact is not servable "
+            "(single timeframe, horizon, calibrator and calibration metrics are required)."
         )
     return (
-        "Every statistical gate passed. Activation stays blocked: the live generator "
-        "has no reviewed inference path for a trained artifact."
+        "Every statistical gate passed. Promotion is decided by the gated activation "
+        "path (operator or automatic); the registry is never bypassed."
     )
 
 
@@ -196,6 +204,12 @@ def run(
     }
     review = review_blockers(frame, test_idx, metrics, diagnostics, trained_timeframes)
 
+    activation_supported = (
+        single_timeframe and horizon_bars > 0 and calibrator is not None and bool(calibration)
+    )
+    activation_blocked = not activation_supported
+    activation_blocked_reason = None if activation_supported else ACTIVATION_BLOCK
+
     gates = independent_promotion_gates(
         metrics=metrics,
         calibration=calibration,
@@ -207,13 +221,11 @@ def run(
         test_samples=int(test_idx.size),
         min_samples=settings.train_min_samples,
         diagnostics=diagnostics,
-        # The live generator has no reviewed inference path for an artifact.
-        activation_supported=False,
+        activation_supported=activation_supported,
     )
     # Family-scoped incumbent comparison (mirrors training.train). Only an
-    # active *independent* model is a valid baseline; while activation is
-    # blocked there is none, so beatsActive passes trivially until Stage 3.
-    active_version = registry.active_version()
+    # active *independent* model is a valid baseline.
+    active_version = registry.active_version("independent")
     active_entry = registry.find_model(active_version) if active_version else None
     active_auc = None
     if active_entry and active_entry.get("modelFamily") == "independent":
@@ -282,8 +294,8 @@ def run(
         "prediction_source": "INDEPENDENT_AI",
         "evidence_source": evidence_source,
         "execution_assumptions_version": execution_assumptions_version,
-        "activation_blocked": True,
-        "activation_blocked_reason": ACTIVATION_BLOCK,
+        "activation_blocked": activation_blocked,
+        "activation_blocked_reason": activation_blocked_reason,
     }
     joblib.dump(artifact, artifact_path)
 
@@ -349,10 +361,12 @@ def run(
         "gatesAllPassed": bool(gates["all"]),
         "statisticalGatesPassed": statistical_ok,
         "reviewBlockers": review["blockers"],
-        "activationSupported": False,
-        "activationBlocked": True,
-        "activationBlockedReason": ACTIVATION_BLOCK,
-        "reason": independent_decision_reason(statistical_ok, review["blockers"]),
+        "activationSupported": activation_supported,
+        "activationBlocked": activation_blocked,
+        "activationBlockedReason": activation_blocked_reason,
+        "reason": independent_decision_reason(
+            statistical_ok, review["blockers"], activation_supported=activation_supported
+        ),
     }
     report = {
         "model": version,
@@ -446,8 +460,8 @@ def run(
             "predictionSource": "INDEPENDENT_AI",
             "evidenceSource": evidence_source,
             "executionAssumptionsVersion": execution_assumptions_version,
-            "activationBlocked": True,
-            "activationBlockedReason": ACTIVATION_BLOCK,
+            "activationBlocked": activation_blocked,
+            "activationBlockedReason": activation_blocked_reason,
         }
     )
 
@@ -520,8 +534,8 @@ def main() -> None:
     )
     print(json.dumps(result, indent=2, default=str))
     print(
-        "Registered as an independent candidate; activation is blocked. "
-        "Training never changes live behaviour."
+        "Registered as an independent candidate; activation requires the gated "
+        "promotion path. Training never changes live behaviour."
     )
 
 

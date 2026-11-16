@@ -3,7 +3,8 @@
 The replay builder must tag its output HISTORICAL_BACKTEST; the observation-fed
 path tags LIVE_PAPER_TRADE. The trainer propagates the dataset's evidenceSource
 and executionAssumptionsVersion into the artifact, evaluations and registry, and
-adds a family-scoped beatsActive gate while activation stays blocked.
+adds a family-scoped beatsActive gate. Servability follows the artifact shape;
+training itself never activates a candidate.
 """
 
 from __future__ import annotations
@@ -100,14 +101,15 @@ def test_trainer_adds_beats_active_and_propagates_evidence(artifact_dir: Path) -
     assert "beatsActive" in result["gates"]
     # No active independent model exists -> beatsActive passes trivially.
     assert result["gates"]["beatsActive"] is True
-    # Activation stays blocked (Stage 3).
-    assert result["gates"]["activationSupported"] is False
-    assert result["decision"]["activationBlocked"] is True
+    # Single-timeframe artifact with calibrator: servable, but never auto-activated.
+    assert result["gates"]["activationSupported"] is True
+    assert result["decision"]["activationBlocked"] is False
     entry = registry.find_model(result["version"])
     assert entry is not None
     assert entry["evidenceSource"] == "LIVE_PAPER_TRADE"
     assert entry["executionAssumptionsVersion"] == "paper-exec-1.0.0"
-    assert entry["activationBlocked"] is True
+    assert entry["activationBlocked"] is False
+    assert registry.active_version("independent") is None
     for evaluation in entry["evaluations"]:
         assert evaluation["metrics"]["evidenceSource"] == "LIVE_PAPER_TRADE"
 

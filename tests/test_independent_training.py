@@ -102,7 +102,7 @@ def _dataset(
     return path
 
 
-def test_training_registers_a_blocked_candidate_and_never_activates(
+def test_training_registers_a_servable_candidate_and_never_activates(
     artifact_dir: Path,
 ) -> None:
     path = _dataset(artifact_dir)
@@ -117,11 +117,14 @@ def test_training_registers_a_blocked_candidate_and_never_activates(
     assert entry["modelFamily"] == "independent"
     assert entry["predictionSource"] == "INDEPENDENT_AI"
     assert entry["featureSchemaVersion"] == FEATURE_SCHEMA
-    assert entry["activationBlocked"] is True
-    assert entry["activationBlockedReason"] == ACTIVATION_BLOCK
+    # A single-timeframe artifact with horizon, calibrator and calibration
+    # metrics is servable; promotion still requires the gated activation path.
+    assert entry["activationBlocked"] is False
+    assert entry["activationBlockedReason"] is None
     gates = entry["promotionGates"]
     assert "all" in gates
-    assert gates["activationSupported"] is False
+    assert gates["activationSupported"] is True
+    # 240 samples leave only 48 test rows, below the 100-sample floor.
     assert gates["all"] is False
     assert entry["metrics"]["statisticalGatesPassed"] == bool(gates["all"])
     for key in ("brierSkill", "aucLower", "decisionThreshold", "selectivePrecision"):
@@ -129,10 +132,11 @@ def test_training_registers_a_blocked_candidate_and_never_activates(
 
     # Training must never change live behaviour.
     assert registry.active_version() is None
+    assert registry.active_version("independent") is None
 
     assert result["decision"]["promoted"] is False
-    assert result["decision"]["activationBlocked"] is True
-    assert result["decision"]["activationSupported"] is False
+    assert result["decision"]["activationBlocked"] is False
+    assert result["decision"]["activationSupported"] is True
     assert result["decision"]["statisticalGatesPassed"] is result["statisticalGatesPassed"]
     assert result["gates"]["all"] == entry["promotionGates"]["all"]
     assert result["evaluation"]["thresholdSelection"]["selectedOn"] == "validation"
@@ -144,8 +148,8 @@ def test_training_registers_a_blocked_candidate_and_never_activates(
     assert artifact["feature_names"] == list(FEATURE_NAMES)
     assert artifact["feature_schema_version"] == FEATURE_SCHEMA
     assert artifact["model_family"] == "independent"
-    assert artifact["activation_blocked"] is True
-    assert artifact["promotionGates"]["activationSupported"] is False
+    assert artifact["activation_blocked"] is False
+    assert artifact["promotionGates"]["activationSupported"] is True
     assert artifact["metrics"]["thresholdSelection"]["selectedOn"] == "validation"
     assert artifact["metrics"]["selective"]["selected"] == result["evaluation"]["selective"]["selected"]
     assert "thresholdSweep" in artifact["metrics"]
@@ -176,10 +180,69 @@ def test_training_registers_a_blocked_candidate_and_never_activates(
     payload = json.loads(report.read_text(encoding="utf-8"))
     assert payload["modelFamily"] == "independent"
     assert payload["decision"]["promoted"] is False
-    assert payload["decision"]["activationSupported"] is False
-    assert payload["gates"]["activationSupported"] is False
+    assert payload["decision"]["activationSupported"] is True
+    assert payload["gates"]["activationSupported"] is True
     assert payload["evaluation"]["decisionThreshold"] == result["evaluation"]["decisionThreshold"]
     assert payload["evaluation"]["selective"]["precision"] == result["evaluation"]["selective"]["precision"]
+
+
+def test_servable_candidate_reports_activation_supported(artifact_dir: Path) -> None:
+    result = run(_dataset(artifact_dir), model_type="logistic", horizon=12)
+    assert result["gates"]["activationSupported"] is True
+    assert result["decision"]["activationBlocked"] is False
+    assert result["decision"]["activationBlockedReason"] is None
+    entry = registry.find_model(str(result["version"]))
+    assert entry["activationBlocked"] is False
+    # Servable does not mean activated: training never promotes.
+    assert registry.active_version("independent") is None
+    assert registry.latest_history() == []
+
+
+def test_pooled_candidate_is_not_servable(artifact_dir: Path) -> None:
+    single = _dataset(artifact_dir, samples=240, name="dsi-pool-a")
+    other = _dataset(artifact_dir, samples=240, name="dsi-pool-b")
+    frame = pd.concat([pd.read_csv(single), pd.read_csv(other)], ignore_index=True)
+    frame["timeframe"] = ["1h"] * 240 + ["4h"] * 240
+    datasets = artifact_dir / "datasets"
+    pooled = datasets / "dsi-pooled.csv.gz"
+    frame.to_csv(pooled, index=False)
+
+    label_counts = {str(key): int(value) for key, value in frame["label"].value_counts().items()}
+    exclusions = {"total": 0, "byReason": {"fixture_filtered": 0}}
+    quality = assess_dataset_quality(
+        frame,
+        feature_names=FEATURE_NAMES,
+        dataset_feature_schema=FEATURE_SCHEMA,
+        served_feature_schema=FEATURE_SCHEMA,
+        label_counts=label_counts,
+        exclusions=exclusions,
+        min_samples=60,
+        min_decisive=60,
+        duplicate_keys=("pair", "timeframe", "signalTime"),
+    )
+    pooled.with_suffix("").with_suffix(".meta.json").write_text(
+        json.dumps(
+            {
+                "version": "dsi-pooled",
+                "modelFamily": "independent",
+                "featureSchemaVersion": FEATURE_SCHEMA,
+                "sampleCount": 480,
+                "decisiveCount": quality["decisiveCount"],
+                "labelCounts": label_counts,
+                "checksum": dataset_checksum(pooled),
+                "exclusions": exclusions,
+                "qualityChecks": quality,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = run(pooled, model_type="logistic", horizon=12)
+    assert result["gates"]["activationSupported"] is False
+    assert result["decision"]["activationBlocked"] is True
+    assert result["decision"]["activationBlockedReason"] == ACTIVATION_BLOCK
+    entry = registry.find_model(str(result["version"]))
+    assert entry["activationBlocked"] is True
 
 
 def test_an_independent_candidate_cannot_be_activated(artifact_dir: Path) -> None:
