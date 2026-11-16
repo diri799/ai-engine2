@@ -45,6 +45,8 @@ def datasets_dir() -> Path:
 def _empty() -> dict[str, Any]:
     return {
         "activeVersion": None,
+        "activeTechnique": None,
+        "activeIndependent": None,
         "models": [],
         "datasets": [],
         "datasetFailures": [],
@@ -63,6 +65,8 @@ def load() -> dict[str, Any]:
     if not isinstance(data, dict):
         return _empty()
     data.setdefault("activeVersion", None)
+    data.setdefault("activeTechnique", None)
+    data.setdefault("activeIndependent", None)
     data.setdefault("models", [])
     data.setdefault("datasets", [])
     data.setdefault("datasetFailures", [])
@@ -133,6 +137,14 @@ def record_failed_dataset(entry: dict[str, Any]) -> dict[str, Any]:
 
 def find_model(version: str) -> dict[str, Any] | None:
     return next((model for model in load()["models"] if model.get("version") == version), None)
+
+
+def _family_of(entry: dict[str, Any]) -> str:
+    return entry.get("modelFamily") or "technique"
+
+
+def _slot_key(family: str) -> str:
+    return "activeIndependent" if family == "independent" else "activeTechnique"
 
 
 #: Gates every candidate is evaluated against before it may serve probabilities.
@@ -240,38 +252,62 @@ def activation_assessment(version: str) -> dict[str, Any]:
     return _assessment(load(), version)
 
 
-def active_version() -> str | None:
+def active_version(family: str = "technique") -> str | None:
     registry = load()
-    version = registry.get("activeVersion")
-    if version and find_model(version) is None:
-        return None
-    return version
+    version = registry.get(_slot_key(family))
+    if version:
+        return version if find_model(version) is not None else None
+    if family == "technique":
+        legacy = registry.get("activeVersion")
+        if legacy:
+            entry = find_model(legacy)
+            if entry is not None and _family_of(entry) == "technique":
+                return legacy
+    return None
 
 
-def set_active(version: str | None, *, reason: str | None = None) -> dict[str, Any]:
+def set_active(
+    version: str | None,
+    *,
+    family: str | None = None,
+    reason: str | None = None,
+) -> dict[str, Any]:
     """Activate a version that passed every gate and append an audit event.
 
-    Returns the history event so callers can persist the exact same identifier
-    instead of guessing whether a promotion has already been recorded.
+    The active slot is per family; the technique slot is mirrored into the
+    legacy ``activeVersion`` key so older readers keep working.
     """
     with _LOCK:
         registry = load()
-        previous = registry.get("activeVersion")
+        entry = None
         if version is not None:
-            if not any(model.get("version") == version for model in registry["models"]):
+            entry = next(
+                (model for model in registry["models"] if model.get("version") == version),
+                None,
+            )
+            if entry is None:
                 raise KeyError(f"Unknown model version {version}")
             assessment = _assessment(registry, version)
             if not assessment["eligible"]:
                 raise ValueError("; ".join(assessment["failureReasons"]))
+        resolved_family = family or (_family_of(entry) if entry is not None else "technique")
+        if entry is not None and family is not None and _family_of(entry) != family:
+            raise ValueError(
+                f"Model {version} belongs to family {_family_of(entry)!r}, not {family!r}"
+            )
+        previous = active_version(resolved_family)
         event = {
             "id": uuid.uuid4().hex,
             "action": "PROMOTE" if version is not None else "DEACTIVATE",
             "fromVersion": previous,
             "toVersion": version,
+            "modelFamily": resolved_family,
             "reason": reason,
             "occurredAt": utc_now(),
         }
-        registry["activeVersion"] = version
+        registry[_slot_key(resolved_family)] = version
+        if resolved_family == "technique":
+            registry["activeVersion"] = version
         registry["history"].append(event)
         save(registry)
         return event
@@ -285,7 +321,9 @@ def latest_history(limit: int = 50) -> list[dict[str, Any]]:
 def snapshot() -> dict[str, Any]:
     registry = load()
     return {
-        "activeVersion": active_version(),
+        "activeVersion": active_version("technique"),
+        "activeTechnique": active_version("technique"),
+        "activeIndependent": active_version("independent"),
         "models": registry["models"],
         "datasets": registry["datasets"],
         "datasetFailures": registry["datasetFailures"],
