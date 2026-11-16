@@ -32,6 +32,7 @@ def health() -> HealthResponse:
         service="forex-ai-engine",
         version=ENGINE_VERSION,
         activeModel=status.get("version"),
+        activeIndependentModel=status.get("independentVersion"),
         uptimeSeconds=round(time.monotonic() - _STARTED_AT, 2),
         featureSchemaVersion=FEATURE_SCHEMA_VERSION,
         independentFeatureSchemaVersion=INDEPENDENT_FEATURE_SCHEMA,
@@ -80,6 +81,8 @@ def ready() -> dict[str, object]:
             "status": "ready" if model.get("version") else "none",
             "activeModel": model.get("version"),
             "error": model.get("error"),
+            "activeIndependentModel": model.get("independentVersion"),
+            "independentError": model.get("independentError"),
         },
         "featureSchema": {
             "status": "up" if INDEPENDENT_FEATURE_NAMES else "down",

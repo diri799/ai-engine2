@@ -486,6 +486,8 @@ class DatasetInfo(BaseModel):
 
 class ModelRegistryResponse(BaseModel):
     activeVersion: str | None
+    activeTechnique: str | None = None
+    activeIndependent: str | None = None
     models: list[ModelArtifactInfo]
     datasets: list[DatasetInfo] = Field(default_factory=list)
 
@@ -495,6 +497,7 @@ class HealthResponse(BaseModel):
     service: str
     version: str
     activeModel: str | None
+    activeIndependentModel: str | None = None
     uptimeSeconds: float
     featureSchemaVersion: str
     independentFeatureSchemaVersion: str

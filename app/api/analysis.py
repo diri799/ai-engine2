@@ -81,6 +81,8 @@ def model_info() -> dict[str, object]:
     return {
         "activeModel": status.get("version"),
         "loadError": status.get("error"),
+        "activeIndependentModel": status.get("independentVersion"),
+        "independentLoadError": status.get("independentError"),
         "models": [
             {
                 "version": model.get("version"),
@@ -148,7 +150,13 @@ def activate_model(version: str, request: ActivationRequest | None = None) -> di
         audit = record("REFUSED", message, failure_reasons=[message])
         raise HTTPException(status_code=409, detail={"message": message, "audit": audit}) from exc
     if active is None:
-        message = f"Model {version} could not be activated: {model_service.error}"
+        family = (registry.find_model(version) or {}).get("modelFamily")
+        load_error = (
+            model_service.independent_error
+            if family == "independent"
+            else model_service.error
+        )
+        message = f"Model {version} could not be activated: {load_error}"
         audit = record("REFUSED", message)
         raise HTTPException(status_code=409, detail={"message": message, "audit": audit})
     event = next(
@@ -161,3 +169,13 @@ def activate_model(version: str, request: ActivationRequest | None = None) -> di
     )
     audit = record("ACTIVATED", f"Model {version} is active", event)
     return {"activeVersion": active, "event": event, "audit": audit}
+
+
+@router.post(
+    "/internal/models/reload",
+    dependencies=[Depends(require_service_token)],
+    tags=["models"],
+)
+def reload_models() -> dict[str, object]:
+    model_service.reload()
+    return {"status": "reloaded", **model_service.status()}
