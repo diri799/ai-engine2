@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from app.config import get_settings
 from app.main import app
 from app.models import registry
+from training.train_independent import ACTIVATION_BLOCK
 
 HEADERS = {"x-service-token": "test-service-token"}
 
@@ -69,7 +70,7 @@ def test_registry_response_preserves_evidence_source_and_execution_version(artif
         "evidenceSource": "LIVE_PAPER_TRADE",
         "executionAssumptionsVersion": "paper-exec-1.0.0",
         "activationBlocked": True,
-        "activationBlockedReason": "no reviewed inference path",
+        "activationBlockedReason": ACTIVATION_BLOCK,
     })
 
     response = TestClient(app).get("/internal/models", headers=HEADERS)

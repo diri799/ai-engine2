@@ -1,8 +1,8 @@
 """Tests for the independent promotion gate vector.
 
 Every gate must fail closed: a missing or non-numeric metric is a failure, and
-the independent family's gate vector always reports that activation is not
-supported, so ``all`` can never be true.
+``activationSupported`` stays false unless the trainer reports the artifact is
+servable, so ``all`` cannot be true for a non-servable artifact.
 """
 
 from __future__ import annotations

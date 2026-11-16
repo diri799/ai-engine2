@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from app.config import FEATURE_SCHEMA_VERSION, get_settings
+from app.independent.evidence_policy import counts_toward_promotion
+from app.independent.features import FEATURE_SCHEMA as INDEPENDENT_FEATURE_SCHEMA
 
 _LOCK = threading.RLock()
 
@@ -215,17 +217,22 @@ def _assessment(registry: dict[str, Any], version: str) -> dict[str, Any]:
     )
     family = entry.get("modelFamily") or "technique"
     model_schema = entry.get("featureSchemaVersion")
-    schema_ok = model_schema == FEATURE_SCHEMA_VERSION
+    engine_schema = (
+        INDEPENDENT_FEATURE_SCHEMA if family == "independent" else FEATURE_SCHEMA_VERSION
+    )
+    schema_ok = model_schema == engine_schema
     reasons: list[str] = []
     if family == "independent":
-        reasons.append(
-            f"Model {version} belongs to the independent family and cannot be "
-            "activated until the independent inference path is wired and reviewed"
-        )
+        evidence_source = entry.get("evidenceSource")
+        if evidence_source is not None and not counts_toward_promotion(evidence_source):
+            reasons.append(
+                f"Model {version} was trained on {evidence_source} evidence, which is "
+                "research-only and never qualifies a model for promotion"
+            )
     if not schema_ok:
         reasons.append(
             f"Model {version} uses feature schema {model_schema!r}, but the engine "
-            f"serves {FEATURE_SCHEMA_VERSION!r}"
+            f"serves {engine_schema!r} for the {family} family"
         )
     blockers = promotion_blockers(entry)
     if blockers:
@@ -241,7 +248,7 @@ def _assessment(registry: dict[str, Any], version: str) -> dict[str, Any]:
         "failureReasons": reasons,
         "schemaCompatibility": {
             "model": model_schema,
-            "engine": FEATURE_SCHEMA_VERSION,
+            "engine": engine_schema,
             "compatible": schema_ok,
         },
     }

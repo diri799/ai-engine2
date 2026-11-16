@@ -2,9 +2,9 @@
 
 The statistical gates mirror the technique floors but add threshold-aware and
 stability checks that matter for a strategy that must choose when to trade.
-The vector always contains ``activationSupported``; the independent family does
-not yet have an inference path in the live generator, so that gate is false and
-``all`` stays false even when every statistical gate passes.
+The vector always contains ``activationSupported``; it is true only when the
+trainer reports the artifact is servable through the reviewed inference path,
+and ``all`` stays false otherwise even when every statistical gate passes.
 """
 
 from __future__ import annotations

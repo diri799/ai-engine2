@@ -13,6 +13,8 @@ from sklearn.linear_model import LogisticRegression
 
 from app.config import FEATURE_SCHEMA_VERSION, get_settings
 from app.features.feature_builder import FEATURE_NAMES
+from app.independent.features import FEATURE_NAMES as INDEPENDENT_FEATURE_NAMES
+from app.independent.features import FEATURE_SCHEMA as INDEPENDENT_FEATURE_SCHEMA
 from app.main import app
 from app.models import promotion_audit, registry
 from app.models.calibration import fit_calibrator
@@ -253,3 +255,73 @@ def test_an_unknown_version_is_refused_and_audited(artifacts: Path) -> None:
     assert detail["audit"]["schemaCompatibility"]["compatible"] is False
     assert registry.active_version() is None
     assert registry.latest_history() == []
+
+
+def _independent_artifact(artifacts: Path, version: str) -> str:
+    model = LogisticRegression().fit(
+        np.array(
+            [[0.0] * len(INDEPENDENT_FEATURE_NAMES), [1.0] * len(INDEPENDENT_FEATURE_NAMES)]
+        ),
+        np.array([0, 1]),
+    )
+    calibrator = fit_calibrator(
+        np.array([0, 1, 0, 1]), np.array([0.1, 0.9, 0.2, 0.8])
+    )
+    relative = f"models/{version}.joblib"
+    target = artifacts / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(
+        {
+            "model": model,
+            "calibrator": calibrator,
+            "feature_names": list(INDEPENDENT_FEATURE_NAMES),
+            "feature_schema_version": INDEPENDENT_FEATURE_SCHEMA,
+            "model_family": "independent",
+            "version": version,
+            "timeframes": ["1h"],
+            "timeframe_minutes": 60,
+            "horizon_bars": 12,
+            "trained_at": "2026-11-01T00:00:00+00:00",
+            "metrics": {
+                "calibration": {"expectedCalibrationError": 0.05},
+                "decisionThreshold": 0.5,
+            },
+        },
+        target,
+    )
+    return relative
+
+
+def test_independent_activation_serves_the_independent_slot_only(artifacts: Path) -> None:
+    gates = {name: True for name in registry.required_gates({"modelFamily": "independent"})}
+    gates["all"] = True
+    entry = {
+        "version": "ind-live",
+        "algorithm": "logistic",
+        "featureSchemaVersion": INDEPENDENT_FEATURE_SCHEMA,
+        "artifactPath": _independent_artifact(artifacts, "ind-live"),
+        "trainedAt": "2026-11-01T00:00:00+00:00",
+        "metrics": {"rocAuc": 0.6},
+        "modelFamily": "independent",
+        "predictionSource": "INDEPENDENT_AI",
+        "evidenceSource": "LIVE_PAPER_TRADE",
+        "promotionGates": gates,
+    }
+    _write(artifacts, [entry])
+    client = TestClient(app)
+
+    response = client.post(
+        "/internal/models/ind-live/activate",
+        headers=HEADERS,
+        json={"operator": "admin-1", "reason": "reviewed inference path"},
+    )
+    assert response.status_code == 200
+    assert response.json()["audit"]["outcome"] == "ACTIVATED"
+    assert response.json()["audit"]["modelFamily"] == "independent"
+
+    # The independent slot serves the model; the technique slot stays untouched.
+    assert model_service.active_independent is not None
+    assert model_service.active_independent.version == "ind-live"
+    assert registry.active_version("independent") == "ind-live"
+    assert registry.active_version() is None
+    assert model_service.active is None

@@ -180,18 +180,22 @@ def test_rollback_records_the_previous_version(artifact_dir: Path) -> None:
     assert [item["toVersion"] for item in registry.latest_history()] == ["second", "first"]
 
 
-def test_set_active_refuses_an_independent_family_model(artifact_dir: Path) -> None:
+def test_set_active_refuses_research_only_independent_evidence(artifact_dir: Path) -> None:
+    gates = {name: True for name in registry.required_gates({"modelFamily": "independent"})}
+    gates["all"] = True
     entry = _entry(
         "indep",
-        _gates(),
+        gates,
         modelFamily="independent",
         featureSchemaVersion="independent-features-v1",
+        evidenceSource="HISTORICAL_BACKTEST",
     )
     _write(artifact_dir, [entry])
 
-    with pytest.raises(ValueError, match="independent family"):
+    with pytest.raises(ValueError, match="research-only"):
         registry.set_active("indep")
     assert registry.active_version() is None
+    assert registry.active_version("independent") is None
     assert registry.latest_history() == []
 
 

@@ -1,8 +1,8 @@
 """Tests for the independent training path.
 
 Training must evaluate chronologically, register a candidate, and never change
-the active model. The registry itself must refuse to activate an independent
-artifact.
+the active model. The registry refuses to activate a candidate that failed its
+promotion gates.
 """
 
 from __future__ import annotations
@@ -245,12 +245,15 @@ def test_pooled_candidate_is_not_servable(artifact_dir: Path) -> None:
     assert entry["activationBlocked"] is True
 
 
-def test_an_independent_candidate_cannot_be_activated(artifact_dir: Path) -> None:
+def test_a_candidate_that_failed_gates_cannot_be_activated(artifact_dir: Path) -> None:
     result = run(_dataset(artifact_dir), model_type="logistic", horizon=12)
 
-    with pytest.raises(ValueError, match="independent family"):
+    # The fixture leaves 48 test samples, below the 100-sample floor, so the
+    # gated activation path refuses the candidate even though it is servable.
+    with pytest.raises(ValueError, match="promotion gates"):
         registry.set_active(str(result["version"]))
     assert registry.active_version() is None
+    assert registry.active_version("independent") is None
     assert registry.latest_history() == []
 
 
