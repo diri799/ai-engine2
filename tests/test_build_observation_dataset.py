@@ -1,6 +1,8 @@
 import gzip
 import json
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -182,6 +184,66 @@ def test_builds_broker_demo_dataset_with_canonical_provenance(tmp_path):
     assert registered[0]["labelDefinition"] == BROKER_LABEL
 
 
+@pytest.mark.parametrize("broker", [False, True], ids=["live-paper", "broker-demo"])
+def test_repeated_builds_produce_byte_identical_gzip(tmp_path, monkeypatch, broker):
+    rows = _broker_rows() if broker else _many(80)
+    exports = _write_batch(
+        tmp_path, rows, version=BROKER_VERSION if broker else LIVE_PAPER_VERSION
+    )
+
+    class FixedDateTime:
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 11, 15, tzinfo=tz)
+
+    monkeypatch.setattr(build_observation_dataset, "datetime", FixedDateTime)
+    monkeypatch.setattr(gzip, "time", SimpleNamespace(time=lambda: 1_700_000_000))
+    first = _build(exports, tmp_path / "first", broker=broker)
+    first_bytes = first.read_bytes()
+
+    monkeypatch.setattr(gzip, "time", SimpleNamespace(time=lambda: 1_700_000_100))
+    second = _build(exports, tmp_path / "second", broker=broker)
+
+    assert second.read_bytes() == first_bytes
+    assert _read_meta(second)["checksum"] == _read_meta(first)["checksum"]
+
+
+@pytest.mark.parametrize("broker", [False, True], ids=["live-paper", "broker-demo"])
+def test_duplicate_selection_is_stable_across_batch_and_row_order(tmp_path, broker):
+    rows = _broker_rows() if broker else _many(80)
+    version = BROKER_VERSION if broker else LIVE_PAPER_VERSION
+    duplicate = dict(rows[0])
+    duplicate.update(
+        predictionId="pred-00000-superseded",
+        status="STOP_REACHED",
+        costAdjustedRealizedR=-1.0,
+    )
+    baseline_exports = _write_batch(
+        tmp_path / "baseline", [*rows, duplicate], version=version
+    )
+    reordered_exports = _write_batch(
+        tmp_path / "reordered", [duplicate, *reversed(rows[40:])], version=version, name="00"
+    )
+    _write_batch(
+        tmp_path / "reordered", list(reversed(rows[:40])), version=version, name="01"
+    )
+
+    baseline = _build(baseline_exports, tmp_path / "baseline-datasets", broker=broker)
+    reordered = _build(reordered_exports, tmp_path / "reordered-datasets", broker=broker)
+
+    assert reordered.read_bytes() == baseline.read_bytes()
+    selected = _read_dataset(reordered)
+    selected_duplicate_key = selected.loc[selected["signalTime"] == rows[0]["signalTime"]]
+    assert selected_duplicate_key["label"].tolist() == [1]
+    assert selected_duplicate_key["outcome"].tolist() == ["TARGET_REACHED"]
+    for path in (baseline, reordered):
+        meta = _read_meta(path)
+        assert meta["sampling"]["supplied"] == 81
+        assert meta["sampling"]["labelled"] == 80
+        assert meta["exclusions"]["duplicatesSuppressed"] == 1
+        assert meta["exclusions"]["byReason"]["duplicate_key"] == 1
+
+
 @pytest.mark.parametrize(
     ("row_change", "reason"),
     [
@@ -266,29 +328,25 @@ def test_rejects_invalid_wrapper_arguments_before_reading_exports(
     assert registry.load()["datasetFailures"] == []
 
 
-@pytest.mark.parametrize("version", [None, "paper-exec-1.0.0", "broker-demo-exec-0.9.0"])
-def test_broker_build_rejects_missing_or_mismatched_batch_version_before_export(
-    tmp_path, monkeypatch, version
-):
+@pytest.mark.parametrize(
+    "version",
+    [None, LIVE_PAPER_VERSION, "broker-demo-exec-0.9.0"],
+    ids=["missing", "paper-version", "old-broker-version"],
+)
+def test_broker_build_rejects_missing_or_mismatched_batch_version(tmp_path, version):
     exports = _write_batch(tmp_path, _broker_rows(), version=BROKER_VERSION, name="00")
     payload = {
         "observations": _broker_rows(),
-        "executionAssumptionsVersion": version,
         "exportedAt": "2026-11-15T00:00:00+00:00",
     }
+    if version is not None:
+        payload["executionAssumptionsVersion"] = version
     (exports / "observations-01.json").write_text(json.dumps(payload), encoding="utf-8")
-    original_read_text = Path.read_text
 
-    def guard_second_batch(path, *args, **kwargs):
-        if path.name == "observations-01.json":
-            payload = original_read_text(path, *args, **kwargs)
-            parsed = json.loads(payload)
-            assert parsed["executionAssumptionsVersion"] != BROKER_VERSION
-            raise ValueError("mismatched broker batch must not be used")
-        return original_read_text(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", guard_second_batch)
-    with pytest.raises(ValueError, match="mismatched broker batch"):
+    with pytest.raises(
+        ValueError,
+        match=r"observations-01\.json: broker execution assumptions version",
+    ):
         _build(exports, tmp_path / "datasets", broker=True)
     assert registry.load()["datasets"] == []
     assert registry.load()["datasetFailures"] == []
