@@ -5,6 +5,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from app.independent.evidence_policy import EVIDENCE_POLICY_VERSION
 from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA
 from training.build_live_paper_dataset import build
 
@@ -99,6 +100,8 @@ def test_builds_live_paper_dataset_from_stored_observations(tmp_path):
     assert set(frame["label"].unique()) == {0, 1}
     meta = json.loads(path.with_suffix("").with_suffix(".meta.json").read_text())
     assert meta["evidenceSource"] == "LIVE_PAPER_TRADE"
+    assert meta["executionEnvironment"] is None
+    assert meta["evidencePolicyVersion"] == EVIDENCE_POLICY_VERSION
     assert meta["modelFamily"] == "independent"
     assert meta["executionAssumptionsVersion"] == "paper-exec-1.0.0"
     assert meta["featureSchemaVersion"] == FEATURE_SCHEMA
