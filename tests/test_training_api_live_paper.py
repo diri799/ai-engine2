@@ -87,6 +87,12 @@ def _wait(client: TestClient, run_id: str, timeout: float = 5.0) -> dict:
     raise AssertionError(f"training run did not finish: {body}")
 
 
+def _assert_no_job(run_id: str) -> None:
+    assert run_id not in training._JOBS
+    assert training._ACTIVE is None
+    assert not (get_settings().artifact_dir / "training-runs" / f"{run_id}.json").exists()
+
+
 def test_live_paper_request_requires_observations(client: TestClient):
     response = client.post(
         "/internal/v1/training/runs",
@@ -95,6 +101,7 @@ def test_live_paper_request_requires_observations(client: TestClient):
     )
     assert response.status_code == 400
     assert "observations" in response.json()["detail"]
+    _assert_no_job("livepaper0001")
 
 
 def test_replay_request_still_requires_candles(client: TestClient):
@@ -105,6 +112,7 @@ def test_replay_request_still_requires_candles(client: TestClient):
     )
     assert response.status_code == 400
     assert "No candles" in response.json()["detail"]
+    _assert_no_job("replay000001")
 
 
 def test_live_paper_rejects_the_technique_family(client: TestClient):
@@ -113,6 +121,28 @@ def test_live_paper_rejects_the_technique_family(client: TestClient):
     response = client.post("/internal/v1/training/runs", json=payload, headers=HEADERS)
     assert response.status_code == 400
     assert "independent" in response.json()["detail"]
+    _assert_no_job("livepaper0003")
+
+
+@pytest.mark.parametrize("environment", ["SIMULATED", "DEMO"])
+def test_live_paper_rejects_mismatched_environment_claims(
+    client: TestClient, environment: str
+):
+    observation = _observation(0)
+    observation["executionEnvironment"] = environment
+    run_id = f"livepaperenv{environment.lower()}"
+    response = client.post(
+        "/internal/v1/training/runs",
+        json=_payload(run_id, [observation]),
+        headers=HEADERS,
+    )
+    if response.status_code == 202:
+        # Finish the erroneously admitted worker before the RED assertion so the
+        # disposable fixture is not torn down underneath a background thread.
+        _wait(client, run_id)
+    assert response.status_code == 400
+    assert "not eligible" in response.json()["detail"]
+    _assert_no_job(run_id)
 
 
 def test_live_paper_run_builds_from_observations(

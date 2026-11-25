@@ -32,6 +32,7 @@ from pydantic import BaseModel, Field
 
 from app.api.analysis import require_service_token
 from app.config import get_settings
+from app.independent.evidence_policy import qualifies_for_training
 from app.independent.execution import EXECUTION_ASSUMPTIONS_VERSION
 from training import (
     build_dataset,
@@ -39,6 +40,10 @@ from training import (
     build_live_paper_dataset,
     train,
     train_independent,
+)
+from training.build_broker_demo_dataset import (
+    EXECUTION_ASSUMPTIONS_VERSION as BROKER_EXECUTION_ASSUMPTIONS_VERSION,
+    build as build_broker_demo_dataset,
 )
 
 logger = logging.getLogger(__name__)
@@ -79,7 +84,7 @@ class TrainingRunRequest(BaseModel):
     # plain token; the backend always sends a UUID.
     runId: str = Field(min_length=8, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
     family: Literal["independent", "technique"] = "independent"
-    source: Literal["replay", "live_paper"] = "replay"
+    source: Literal["replay", "live_paper", "broker_demo"] = "replay"
     series: list[CandleSeries] = Field(default_factory=list, max_length=MAX_SERIES)
     observations: list[dict[str, Any]] = Field(default_factory=list, max_length=MAX_OBSERVATIONS)
     executionAssumptionsVersion: str | None = Field(default=None, max_length=64)
@@ -90,6 +95,46 @@ class TrainingRunRequest(BaseModel):
     horizonBars: int = Field(default=12, ge=1, le=200)
     modelType: str = Field(default="gradient_boosting", max_length=32)
     seed: int = Field(default=42, ge=0, le=1_000_000)
+
+
+def _validate_observation_request(request: TrainingRunRequest) -> None:
+    if request.family != "independent":
+        raise HTTPException(
+            status_code=400,
+            detail="Observation-fed training is independent-family only",
+        )
+    if not request.observations:
+        raise HTTPException(
+            status_code=400,
+            detail="No stored observations were supplied for training",
+        )
+    if (
+        request.source == "broker_demo"
+        and request.executionAssumptionsVersion != BROKER_EXECUTION_ASSUMPTIONS_VERSION
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Broker demo training requires broker-demo-exec-1.0.0",
+        )
+    expected_source = (
+        "BROKER_DEMO_TRADE" if request.source == "broker_demo" else "LIVE_PAPER_TRADE"
+    )
+    for index, observation in enumerate(request.observations):
+        source = observation.get("evidenceSource")
+        environment = observation.get("executionEnvironment")
+        if not qualifies_for_training(str(source), environment):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"Observation {index} is not eligible for {request.source} training: "
+                    f"source={source!r}, executionEnvironment={environment!r}"
+                ),
+            )
+        if source != expected_source:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Observation {index} does not match the requested {request.source} source",
+            )
 
 
 @dataclass
@@ -285,20 +330,33 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
     settings = get_settings()
     try:
         job.status = "BUILDING"
-        job.stage = "Building a labelled dataset from the supplied candles"
+        if request.source == "broker_demo":
+            job.stage = "Building a labelled dataset from stored broker-demo observations"
+        else:
+            job.stage = "Building a labelled dataset from the supplied candles"
         job.started_at = _now()
         _persist(job)
 
-        if request.source == "live_paper":
-            job.stage = "Building a labelled dataset from stored live-paper observations"
+        if request.source in {"live_paper", "broker_demo"}:
+            if request.source == "broker_demo":
+                job.stage = "Building a labelled dataset from stored broker-demo observations"
+            else:
+                job.stage = "Building a labelled dataset from stored live-paper observations"
             observation_count = _write_observations(request, exports_dir)
             job.candle_count = observation_count
-            dataset_path = build_live_paper_dataset.build(
-                exports_dir,
-                settings.artifact_dir / "datasets",
-                execution_assumptions_version=request.executionAssumptionsVersion
-                or EXECUTION_ASSUMPTIONS_VERSION,
-            )
+            if request.source == "broker_demo":
+                dataset_path = build_broker_demo_dataset(
+                    exports_dir,
+                    settings.artifact_dir / "datasets",
+                    execution_assumptions_version=BROKER_EXECUTION_ASSUMPTIONS_VERSION,
+                )
+            else:
+                dataset_path = build_live_paper_dataset.build(
+                    exports_dir,
+                    settings.artifact_dir / "datasets",
+                    execution_assumptions_version=request.executionAssumptionsVersion
+                    or EXECUTION_ASSUMPTIONS_VERSION,
+                )
         elif request.family == "independent":
             candle_count = _write_exports(request, exports_dir)
             job.candle_count = candle_count
@@ -425,15 +483,8 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
     status_code=202,
 )
 def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
-    if request.source == "live_paper":
-        if request.family != "independent":
-            raise HTTPException(
-                status_code=400, detail="Live-paper training is independent-family only"
-            )
-        if not request.observations:
-            raise HTTPException(
-                status_code=400, detail="No stored observations were supplied for training"
-            )
+    if request.source in {"live_paper", "broker_demo"}:
+        _validate_observation_request(request)
         if len(request.observations) > MAX_OBSERVATIONS:
             raise HTTPException(
                 status_code=413,
