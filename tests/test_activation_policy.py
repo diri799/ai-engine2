@@ -82,6 +82,15 @@ def _register_broker_candidate(
     return entry
 
 
+def _register_broker_model(
+    artifacts: Path, entry: dict, artifact: dict | None = None
+) -> None:
+    artifact_path = artifacts / entry["artifactPath"]
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(_broker_artifact(entry) if artifact is None else artifact, artifact_path)
+    registry.upsert_model(entry)
+
+
 def _assert_broker_refused(version: str, reason_fragment: str) -> None:
     assessment = registry.activation_assessment(version)
     assert assessment["eligible"] is False
@@ -166,6 +175,109 @@ def test_broker_demo_requires_a_linked_dataset(artifacts: Path) -> None:
     artifact_path.parent.mkdir(parents=True)
     joblib.dump(_broker_artifact(entry), artifact_path)
     registry.upsert_model(entry)
+
+    _assert_broker_refused("i-broker-1", "linked BROKER_DEMO_TRADE DEMO dataset")
+
+
+@pytest.mark.parametrize("dataset_version", ["MISSING", None, "", 42])
+def test_broker_demo_requires_nonempty_string_dataset_version(
+    artifacts: Path, dataset_version: object
+) -> None:
+    entry = _broker_entry("i-broker-1")
+    dataset = _broker_dataset()
+    if dataset_version == "MISSING":
+        del entry["datasetVersion"]
+        del dataset["version"]
+    else:
+        entry["datasetVersion"] = dataset_version
+        dataset["version"] = dataset_version
+    registry.upsert_dataset(dataset)
+    _register_broker_model(artifacts, entry)
+
+    _assert_broker_refused("i-broker-1", "datasetVersion")
+
+
+def test_broker_demo_rejects_dataset_without_version(artifacts: Path) -> None:
+    entry = _broker_entry("i-broker-1")
+    dataset = _broker_dataset()
+    del dataset["version"]
+    registry.upsert_dataset(dataset)
+    _register_broker_model(artifacts, entry)
+
+    _assert_broker_refused("i-broker-1", "linked BROKER_DEMO_TRADE DEMO dataset")
+
+
+@pytest.mark.parametrize("dataset_version", ["MISSING", None])
+def test_broker_demo_rejects_absent_artifact_dataset_version_with_null_linkage(
+    artifacts: Path, dataset_version: object
+) -> None:
+    entry = _broker_entry("i-broker-1")
+    dataset = _broker_dataset()
+    if dataset_version == "MISSING":
+        del entry["datasetVersion"]
+        del dataset["version"]
+    else:
+        entry["datasetVersion"] = None
+        dataset["version"] = None
+    registry.upsert_dataset(dataset)
+    artifact = _broker_artifact(entry)
+    del artifact["dataset_version"]
+    _register_broker_model(artifacts, entry, artifact)
+
+    _assert_broker_refused("i-broker-1", "artifact provenance differs from registry")
+
+
+@pytest.mark.parametrize(
+    "duplicate_updates",
+    [{}, {"executionEnvironment": "SIMULATED"}],
+    ids=["matching-provenance", "conflicting-provenance"],
+)
+def test_broker_demo_rejects_duplicate_dataset_versions(
+    artifacts: Path, duplicate_updates: dict
+) -> None:
+    registry.upsert_dataset(_broker_dataset())
+    duplicate = _broker_dataset()
+    duplicate.update(duplicate_updates)
+    data = registry.load()
+    data["datasets"].append(duplicate)
+    registry.save(data)
+    _register_broker_model(artifacts, _broker_entry("i-broker-1"))
+
+    _assert_broker_refused("i-broker-1", "exactly one")
+
+
+@pytest.mark.parametrize("malformed_entry", [None, "not-a-mapping", ["not-a-mapping"]])
+@pytest.mark.parametrize("position", ["before", "after"])
+def test_broker_demo_rejects_non_mapping_dataset_entries(
+    artifacts: Path, malformed_entry: object, position: str
+) -> None:
+    registry.upsert_dataset(_broker_dataset())
+    data = registry.load()
+    if position == "before":
+        data["datasets"].insert(0, malformed_entry)
+    else:
+        data["datasets"].append(malformed_entry)
+    registry.save(data)
+    _register_broker_model(artifacts, _broker_entry("i-broker-1"))
+
+    _assert_broker_refused("i-broker-1", "datasets")
+
+
+@pytest.mark.parametrize(
+    "datasets",
+    ["MISSING", None, {"not": "a list"}, "not-a-list", (_broker_dataset(),)],
+    ids=["missing", "null", "mapping", "string", "tuple"],
+)
+def test_broker_demo_rejects_malformed_datasets_container(
+    artifacts: Path, monkeypatch: pytest.MonkeyPatch, datasets: object
+) -> None:
+    _register_broker_model(artifacts, _broker_entry("i-broker-1"))
+    data = registry.load()
+    if datasets == "MISSING":
+        del data["datasets"]
+    else:
+        data["datasets"] = datasets
+    monkeypatch.setattr(registry, "load", lambda: data)
 
     _assert_broker_refused("i-broker-1", "linked BROKER_DEMO_TRADE DEMO dataset")
 

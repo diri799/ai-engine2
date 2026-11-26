@@ -17,6 +17,7 @@ import json
 import os
 import threading
 import uuid
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -196,17 +197,35 @@ def promotion_blockers(model: dict[str, Any]) -> list[str]:
 def _broker_dataset_matches(
     registry: dict[str, Any], entry: dict[str, Any]
 ) -> tuple[bool, str]:
-    dataset = next(
-        (
-            item
-            for item in registry["datasets"]
-            if item.get("version") == entry.get("datasetVersion")
-        ),
-        None,
-    )
+    dataset_version = entry.get("datasetVersion")
+    if not isinstance(dataset_version, str) or not dataset_version:
+        return (
+            False,
+            f"Model {entry.get('version')} requires a nonempty string datasetVersion "
+            "for BROKER_DEMO_TRADE evidence",
+        )
+    datasets = registry.get("datasets")
+    if not isinstance(datasets, list) or any(
+        not isinstance(item, Mapping) for item in datasets
+    ):
+        return (
+            False,
+            f"Model {entry.get('version')} requires registry datasets to be a list of "
+            "mappings with exactly one linked BROKER_DEMO_TRADE DEMO dataset",
+        )
+    matching_datasets = [
+        item for item in datasets if item.get("version") == dataset_version
+    ]
+    if len(matching_datasets) != 1:
+        return (
+            False,
+            f"Model {entry.get('version')} requires exactly one linked "
+            "BROKER_DEMO_TRADE DEMO dataset with datasetVersion "
+            f"{dataset_version!r}",
+        )
+    dataset = matching_datasets[0]
     if (
-        dataset is None
-        or dataset.get("evidenceSource") != "BROKER_DEMO_TRADE"
+        dataset.get("evidenceSource") != "BROKER_DEMO_TRADE"
         or dataset.get("executionEnvironment") != "DEMO"
     ):
         return (
@@ -245,7 +264,10 @@ def _broker_artifact_matches(entry: dict[str, Any]) -> tuple[bool, str]:
         "execution_environment": entry.get("executionEnvironment"),
         "execution_assumptions_version": entry.get("executionAssumptionsVersion"),
     }
-    if any(artifact.get(key) != value for key, value in expected.items()):
+    if any(
+        key not in artifact or artifact[key] != value
+        for key, value in expected.items()
+    ):
         return False, "artifact provenance differs from registry"
     return True, ""
 
