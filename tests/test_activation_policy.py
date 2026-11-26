@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import joblib
 import pytest
 
 from app.config import FEATURE_SCHEMA_VERSION
@@ -22,6 +23,71 @@ def _ind_entry(version: str, evidence=None) -> dict:
     if evidence is not None:
         entry["evidenceSource"] = evidence
     return entry
+
+
+BROKER_EXECUTION_VERSION = "broker-demo-exec-1.0.0"
+BROKER_DATASET_VERSION = "dsi-broker-demo-1"
+
+
+def _broker_entry(version: str) -> dict:
+    entry = _ind_entry(version, "BROKER_DEMO_TRADE")
+    entry.update(
+        {
+            "datasetVersion": BROKER_DATASET_VERSION,
+            "executionEnvironment": "DEMO",
+            "executionAssumptionsVersion": BROKER_EXECUTION_VERSION,
+        }
+    )
+    return entry
+
+
+def _broker_dataset(version: str = BROKER_DATASET_VERSION) -> dict:
+    return {
+        "version": version,
+        "evidenceSource": "BROKER_DEMO_TRADE",
+        "executionEnvironment": "DEMO",
+        "executionAssumptionsVersion": BROKER_EXECUTION_VERSION,
+    }
+
+
+def _broker_artifact(entry: dict) -> dict:
+    return {
+        "version": entry.get("version"),
+        "dataset_version": entry.get("datasetVersion"),
+        "evidence_source": entry.get("evidenceSource"),
+        "execution_environment": entry.get("executionEnvironment"),
+        "execution_assumptions_version": entry.get("executionAssumptionsVersion"),
+    }
+
+
+def _register_broker_candidate(
+    artifacts: Path,
+    version: str = "i-broker-1",
+    *,
+    model_updates: dict | None = None,
+    dataset_updates: dict | None = None,
+    artifact_updates: dict | None = None,
+) -> dict:
+    entry = _broker_entry(version)
+    entry.update(model_updates or {})
+    dataset = _broker_dataset(entry["datasetVersion"])
+    dataset.update(dataset_updates or {})
+    registry.upsert_dataset(dataset)
+    artifact = _broker_artifact(entry)
+    artifact.update(artifact_updates or {})
+    artifact_path = artifacts / entry["artifactPath"]
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(artifact, artifact_path)
+    registry.upsert_model(entry)
+    return entry
+
+
+def _assert_broker_refused(version: str, reason_fragment: str) -> None:
+    assessment = registry.activation_assessment(version)
+    assert assessment["eligible"] is False
+    assert any(reason_fragment in reason for reason in assessment["failureReasons"])
+    with pytest.raises(ValueError, match=reason_fragment):
+        registry.set_active(version)
 
 
 def test_eligible_independent_candidate_can_activate(artifacts: Path) -> None:
@@ -60,3 +126,189 @@ def test_technique_evidence_policy_is_unchanged(artifacts: Path) -> None:
     entry["evidenceSource"] = "HISTORICAL_BACKTEST"
     registry.upsert_model(entry)
     assert registry.activation_assessment("t-1")["eligible"] is True
+
+
+def test_matching_broker_demo_candidate_can_activate(artifacts: Path) -> None:
+    _register_broker_candidate(artifacts)
+
+    assessment = registry.activation_assessment("i-broker-1")
+    assert assessment["eligible"] is True
+    assert assessment["failureReasons"] == []
+
+    event = registry.set_active("i-broker-1", reason="reviewed demo evidence")
+    assert event["modelFamily"] == "independent"
+    assert registry.active_version("independent") == "i-broker-1"
+
+
+@pytest.mark.parametrize("environment", ["SIMULATED", None, "MISSING", "REAL"])
+def test_broker_demo_requires_demo_environment(
+    artifacts: Path, environment: str | None
+) -> None:
+    if environment == "MISSING":
+        entry = _broker_entry("i-broker-1")
+        del entry["executionEnvironment"]
+        registry.upsert_dataset(_broker_dataset())
+        artifact_path = artifacts / "models" / "i-broker-1.joblib"
+        artifact_path.parent.mkdir(parents=True)
+        joblib.dump(_broker_artifact(entry), artifact_path)
+        registry.upsert_model(entry)
+    else:
+        _register_broker_candidate(
+            artifacts, model_updates={"executionEnvironment": environment}
+        )
+
+    _assert_broker_refused("i-broker-1", "executionEnvironment=DEMO")
+
+
+def test_broker_demo_requires_a_linked_dataset(artifacts: Path) -> None:
+    entry = _broker_entry("i-broker-1")
+    artifact_path = artifacts / entry["artifactPath"]
+    artifact_path.parent.mkdir(parents=True)
+    joblib.dump(_broker_artifact(entry), artifact_path)
+    registry.upsert_model(entry)
+
+    _assert_broker_refused("i-broker-1", "linked BROKER_DEMO_TRADE DEMO dataset")
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("evidenceSource", "LIVE_PAPER_TRADE"),
+        ("evidenceSource", None),
+        ("executionEnvironment", "SIMULATED"),
+        ("executionEnvironment", None),
+    ],
+)
+def test_broker_demo_requires_matching_dataset_provenance(
+    artifacts: Path, field: str, value: str | None
+) -> None:
+    _register_broker_candidate(artifacts, dataset_updates={field: value})
+
+    _assert_broker_refused("i-broker-1", "linked BROKER_DEMO_TRADE DEMO dataset")
+
+
+@pytest.mark.parametrize(
+    ("model_version", "dataset_version"),
+    [
+        ("broker-demo-exec-2.0.0", BROKER_EXECUTION_VERSION),
+        (BROKER_EXECUTION_VERSION, "broker-demo-exec-2.0.0"),
+        (None, BROKER_EXECUTION_VERSION),
+        (BROKER_EXECUTION_VERSION, None),
+        (None, None),
+        ("broker-demo-exec-2.0.0", "broker-demo-exec-2.0.0"),
+    ],
+)
+def test_broker_demo_requires_canonical_matching_execution_assumptions(
+    artifacts: Path, model_version: str | None, dataset_version: str | None
+) -> None:
+    _register_broker_candidate(
+        artifacts,
+        model_updates={"executionAssumptionsVersion": model_version},
+        dataset_updates={"executionAssumptionsVersion": dataset_version},
+    )
+
+    _assert_broker_refused("i-broker-1", "same execution assumptions version")
+
+
+def test_broker_demo_rejects_missing_artifact_path(artifacts: Path) -> None:
+    entry = _broker_entry("i-broker-1")
+    del entry["artifactPath"]
+    registry.upsert_dataset(_broker_dataset())
+    artifact_path = artifacts / "models" / "i-broker-1.joblib"
+    artifact_path.parent.mkdir(parents=True)
+    joblib.dump(_broker_artifact(entry), artifact_path)
+    registry.upsert_model(entry)
+
+    _assert_broker_refused("i-broker-1", "missing artifact path")
+
+
+def test_broker_demo_rejects_missing_artifact_file(artifacts: Path) -> None:
+    entry = _broker_entry("i-broker-1")
+    registry.upsert_dataset(_broker_dataset())
+    registry.upsert_model(entry)
+
+    _assert_broker_refused("i-broker-1", "unreadable broker artifact")
+
+
+def test_broker_demo_rejects_unreadable_artifact(artifacts: Path) -> None:
+    _register_broker_candidate(artifacts)
+    (artifacts / "models" / "i-broker-1.joblib").write_bytes(b"not a joblib artifact")
+
+    _assert_broker_refused("i-broker-1", "unreadable broker artifact")
+
+
+def test_broker_demo_rejects_non_mapping_artifact(artifacts: Path) -> None:
+    _register_broker_candidate(artifacts)
+    joblib.dump(["not", "a", "mapping"], artifacts / "models" / "i-broker-1.joblib")
+
+    _assert_broker_refused("i-broker-1", "invalid broker artifact")
+
+
+def test_broker_demo_rejects_path_escaping_artifact(artifacts: Path) -> None:
+    outside = artifacts.parent / "outside-broker.joblib"
+    joblib.dump(_broker_artifact(_broker_entry("i-broker-1")), outside)
+    entry = _broker_entry("i-broker-1")
+    entry["artifactPath"] = "../outside-broker.joblib"
+    registry.upsert_dataset(_broker_dataset())
+    registry.upsert_model(entry)
+
+    _assert_broker_refused("i-broker-1", "unreadable broker artifact")
+
+
+@pytest.mark.parametrize(
+    ("artifact_key", "different_value"),
+    [
+        ("evidence_source", "LIVE_PAPER_TRADE"),
+        ("execution_environment", "SIMULATED"),
+        ("execution_assumptions_version", "broker-demo-exec-2.0.0"),
+        ("dataset_version", "dsi-other"),
+        ("version", "ind-model-other"),
+    ],
+)
+def test_broker_demo_rejects_artifact_registry_mismatch(
+    artifacts: Path, artifact_key: str, different_value: str
+) -> None:
+    _register_broker_candidate(artifacts, artifact_updates={artifact_key: different_value})
+
+    _assert_broker_refused("i-broker-1", "artifact provenance differs from registry")
+
+
+@pytest.mark.parametrize(
+    "artifact_key",
+    [
+        "evidence_source",
+        "execution_environment",
+        "execution_assumptions_version",
+        "dataset_version",
+        "version",
+    ],
+)
+def test_broker_demo_rejects_missing_artifact_provenance(
+    artifacts: Path, artifact_key: str
+) -> None:
+    _register_broker_candidate(artifacts)
+    artifact_path = artifacts / "models" / "i-broker-1.joblib"
+    artifact = joblib.load(artifact_path)
+    del artifact[artifact_key]
+    joblib.dump(artifact, artifact_path)
+
+    _assert_broker_refused("i-broker-1", "artifact provenance differs from registry")
+
+
+def test_unknown_evidence_source_fails_closed(artifacts: Path) -> None:
+    registry.upsert_model(_ind_entry("i-unknown", "UNKNOWN_TRADE"))
+
+    assessment = registry.activation_assessment("i-unknown")
+    assert assessment["eligible"] is False
+    assert any("research-only" in reason for reason in assessment["failureReasons"])
+
+
+def test_technique_broker_source_does_not_trigger_independent_artifact_checks(
+    artifacts: Path,
+) -> None:
+    entry = _entry("t-broker")
+    entry["evidenceSource"] = "BROKER_DEMO_TRADE"
+    entry["executionEnvironment"] = "DEMO"
+    registry.upsert_model(entry)
+
+    assert registry.activation_assessment("t-broker")["eligible"] is True

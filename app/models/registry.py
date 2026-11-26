@@ -21,11 +21,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import joblib
+
 from app.config import FEATURE_SCHEMA_VERSION, get_settings
 from app.independent.evidence_policy import counts_toward_promotion
 from app.independent.features import FEATURE_SCHEMA as INDEPENDENT_FEATURE_SCHEMA
 
 _LOCK = threading.RLock()
+BROKER_DEMO_EXECUTION_VERSION = "broker-demo-exec-1.0.0"
 
 
 def registry_path() -> Path:
@@ -190,6 +193,63 @@ def promotion_blockers(model: dict[str, Any]) -> list[str]:
     return sorted(set(missing) | set(failed))
 
 
+def _broker_dataset_matches(
+    registry: dict[str, Any], entry: dict[str, Any]
+) -> tuple[bool, str]:
+    dataset = next(
+        (
+            item
+            for item in registry["datasets"]
+            if item.get("version") == entry.get("datasetVersion")
+        ),
+        None,
+    )
+    if (
+        dataset is None
+        or dataset.get("evidenceSource") != "BROKER_DEMO_TRADE"
+        or dataset.get("executionEnvironment") != "DEMO"
+    ):
+        return (
+            False,
+            f"Model {entry.get('version')} requires a linked BROKER_DEMO_TRADE DEMO dataset",
+        )
+    if (
+        entry.get("executionAssumptionsVersion") != BROKER_DEMO_EXECUTION_VERSION
+        or dataset.get("executionAssumptionsVersion") != BROKER_DEMO_EXECUTION_VERSION
+    ):
+        return (
+            False,
+            f"Model {entry.get('version')} and its linked dataset must record the same "
+            f"execution assumptions version {BROKER_DEMO_EXECUTION_VERSION}",
+        )
+    return True, ""
+
+
+def _broker_artifact_matches(entry: dict[str, Any]) -> tuple[bool, str]:
+    try:
+        relative_path = entry.get("artifactPath")
+        if not isinstance(relative_path, str) or not relative_path:
+            return False, "missing artifact path"
+        root = get_settings().artifact_dir.resolve()
+        artifact_path = (root / relative_path).resolve()
+        artifact_path.relative_to(root)
+        artifact = joblib.load(artifact_path)
+    except Exception:
+        return False, "unreadable broker artifact"
+    if not isinstance(artifact, dict):
+        return False, "invalid broker artifact"
+    expected = {
+        "version": entry.get("version"),
+        "dataset_version": entry.get("datasetVersion"),
+        "evidence_source": entry.get("evidenceSource"),
+        "execution_environment": entry.get("executionEnvironment"),
+        "execution_assumptions_version": entry.get("executionAssumptionsVersion"),
+    }
+    if any(artifact.get(key) != value for key, value in expected.items()):
+        return False, "artifact provenance differs from registry"
+    return True, ""
+
+
 def _assessment(registry: dict[str, Any], version: str) -> dict[str, Any]:
     entry = next(
         (model for model in registry["models"] if model.get("version") == version),
@@ -224,11 +284,26 @@ def _assessment(registry: dict[str, Any], version: str) -> dict[str, Any]:
     reasons: list[str] = []
     if family == "independent":
         evidence_source = entry.get("evidenceSource")
-        if evidence_source is not None and not counts_toward_promotion(evidence_source):
+        execution_environment = entry.get("executionEnvironment")
+        if evidence_source is not None and not counts_toward_promotion(
+            evidence_source, execution_environment
+        ):
             reasons.append(
                 f"Model {version} was trained on {evidence_source} evidence, which is "
                 "research-only and never qualifies a model for promotion"
             )
+        if evidence_source == "BROKER_DEMO_TRADE":
+            if execution_environment != "DEMO":
+                reasons.append(
+                    f"Model {version} must have executionEnvironment=DEMO for "
+                    "BROKER_DEMO_TRADE evidence"
+                )
+            dataset_matches, dataset_reason = _broker_dataset_matches(registry, entry)
+            if not dataset_matches:
+                reasons.append(dataset_reason)
+            artifact_matches, artifact_reason = _broker_artifact_matches(entry)
+            if not artifact_matches:
+                reasons.append(artifact_reason)
     if not schema_ok:
         reasons.append(
             f"Model {version} uses feature schema {model_schema!r}, but the engine "

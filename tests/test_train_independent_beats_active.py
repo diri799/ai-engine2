@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import joblib
 import pandas as pd
 import pytest
 
@@ -35,7 +36,13 @@ def artifact_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     get_settings.cache_clear()
 
 
-def _dataset(root: Path, *, evidence_source: str = "LIVE_PAPER_TRADE") -> Path:
+def _dataset(
+    root: Path,
+    *,
+    evidence_source: str = "LIVE_PAPER_TRADE",
+    execution_environment: str | None = None,
+    execution_assumptions_version: str | None = "paper-exec-1.0.0",
+) -> Path:
     rows: list[dict[str, object]] = []
     for index in range(240):
         label = 1 if (index * 37) % 100 < 50 else 0
@@ -80,7 +87,8 @@ def _dataset(root: Path, *, evidence_source: str = "LIVE_PAPER_TRADE") -> Path:
                 "modelFamily": "independent",
                 "predictionSource": "INDEPENDENT_AI",
                 "evidenceSource": evidence_source,
-                "executionAssumptionsVersion": "paper-exec-1.0.0",
+                "executionEnvironment": execution_environment,
+                "executionAssumptionsVersion": execution_assumptions_version,
                 "featureSchemaVersion": FEATURE_SCHEMA,
                 "sampleCount": 240,
                 "decisiveCount": quality["decisiveCount"],
@@ -95,8 +103,11 @@ def _dataset(root: Path, *, evidence_source: str = "LIVE_PAPER_TRADE") -> Path:
     return path
 
 
-def test_trainer_adds_beats_active_and_propagates_evidence(artifact_dir: Path) -> None:
-    path = _dataset(artifact_dir)
+@pytest.mark.parametrize("evidence_source", ["LIVE_PAPER_TRADE", "HISTORICAL_BACKTEST"])
+def test_trainer_adds_beats_active_and_propagates_evidence(
+    artifact_dir: Path, evidence_source: str
+) -> None:
+    path = _dataset(artifact_dir, evidence_source=evidence_source)
     result = run(path, model_type="logistic", horizon=12)
     assert "beatsActive" in result["gates"]
     # No active independent model exists -> beatsActive passes trivially.
@@ -106,12 +117,60 @@ def test_trainer_adds_beats_active_and_propagates_evidence(artifact_dir: Path) -
     assert result["decision"]["activationBlocked"] is False
     entry = registry.find_model(result["version"])
     assert entry is not None
-    assert entry["evidenceSource"] == "LIVE_PAPER_TRADE"
+    assert entry["evidenceSource"] == evidence_source
+    assert entry["executionEnvironment"] is None
     assert entry["executionAssumptionsVersion"] == "paper-exec-1.0.0"
     assert entry["activationBlocked"] is False
     assert registry.active_version("independent") is None
     for evaluation in entry["evaluations"]:
-        assert evaluation["metrics"]["evidenceSource"] == "LIVE_PAPER_TRADE"
+        assert evaluation["metrics"]["evidenceSource"] == evidence_source
+        assert evaluation["metrics"]["executionEnvironment"] is None
+        assert evaluation["metrics"]["executionAssumptionsVersion"] == "paper-exec-1.0.0"
+
+    artifact = joblib.load(artifact_dir / entry["artifactPath"])
+    assert artifact["evidence_source"] == evidence_source
+    assert artifact["execution_environment"] is None
+    assert artifact["execution_assumptions_version"] == "paper-exec-1.0.0"
+
+    report = json.loads(Path(result["report"]).read_text(encoding="utf-8"))
+    assert report["dataset"]["evidenceSource"] == evidence_source
+    assert report["dataset"]["executionEnvironment"] is None
+    assert report["dataset"]["executionAssumptionsVersion"] == "paper-exec-1.0.0"
+    assert result["executionEnvironment"] is None
+    assert result["executionAssumptionsVersion"] == "paper-exec-1.0.0"
+
+
+def test_trainer_propagates_broker_demo_execution_provenance(artifact_dir: Path) -> None:
+    path = _dataset(
+        artifact_dir,
+        evidence_source="BROKER_DEMO_TRADE",
+        execution_environment="DEMO",
+        execution_assumptions_version="broker-demo-exec-1.0.0",
+    )
+
+    result = run(path, model_type="logistic", horizon=12)
+
+    entry = registry.find_model(result["version"])
+    assert entry is not None
+    assert entry["evidenceSource"] == "BROKER_DEMO_TRADE"
+    assert entry["executionEnvironment"] == "DEMO"
+    assert entry["executionAssumptionsVersion"] == "broker-demo-exec-1.0.0"
+    for evaluation in entry["evaluations"]:
+        assert evaluation["metrics"]["evidenceSource"] == "BROKER_DEMO_TRADE"
+        assert evaluation["metrics"]["executionEnvironment"] == "DEMO"
+        assert evaluation["metrics"]["executionAssumptionsVersion"] == "broker-demo-exec-1.0.0"
+
+    artifact = joblib.load(artifact_dir / entry["artifactPath"])
+    assert artifact["evidence_source"] == "BROKER_DEMO_TRADE"
+    assert artifact["execution_environment"] == "DEMO"
+    assert artifact["execution_assumptions_version"] == "broker-demo-exec-1.0.0"
+
+    report = json.loads(Path(result["report"]).read_text(encoding="utf-8"))
+    assert report["dataset"]["evidenceSource"] == "BROKER_DEMO_TRADE"
+    assert report["dataset"]["executionEnvironment"] == "DEMO"
+    assert report["dataset"]["executionAssumptionsVersion"] == "broker-demo-exec-1.0.0"
+    assert result["executionEnvironment"] == "DEMO"
+    assert result["executionAssumptionsVersion"] == "broker-demo-exec-1.0.0"
 
 
 def test_required_gates_includes_beats_active_for_independent() -> None:

@@ -244,6 +244,7 @@ def run(
     model_dir.mkdir(parents=True, exist_ok=True)
     artifact_path = model_dir / f"{version}.joblib"
     evidence_source = meta.get("evidenceSource", "HISTORICAL_BACKTEST")
+    execution_environment = meta.get("executionEnvironment")
     execution_assumptions_version = meta.get("executionAssumptionsVersion")
 
     artifact_metrics = {
@@ -293,6 +294,7 @@ def run(
         "model_family": "independent",
         "prediction_source": "INDEPENDENT_AI",
         "evidence_source": evidence_source,
+        "execution_environment": execution_environment,
         "execution_assumptions_version": execution_assumptions_version,
         "activation_blocked": activation_blocked,
         "activation_blocked_reason": activation_blocked_reason,
@@ -311,6 +313,8 @@ def run(
             "datasetVersion": dataset_version,
             "modelVersion": version,
             "evidenceSource": evidence_source,
+            "executionEnvironment": execution_environment,
+            "executionAssumptionsVersion": execution_assumptions_version,
         }
 
     evaluations = [
@@ -375,6 +379,8 @@ def run(
         "dataset": {
             "version": meta.get("version", dataset_path.stem),
             "evidenceSource": evidence_source,
+            "executionEnvironment": execution_environment,
+            "executionAssumptionsVersion": execution_assumptions_version,
             "checksum": artifact["dataset_checksum"],
             "sampleCount": int(meta.get("sampleCount", len(frame))),
             "usedSampleCount": int(len(frame)),
@@ -459,6 +465,7 @@ def run(
             "modelFamily": "independent",
             "predictionSource": "INDEPENDENT_AI",
             "evidenceSource": evidence_source,
+            "executionEnvironment": execution_environment,
             "executionAssumptionsVersion": execution_assumptions_version,
             "activationBlocked": activation_blocked,
             "activationBlockedReason": activation_blocked_reason,
@@ -473,6 +480,9 @@ def run(
     return {
         "version": version,
         "dataset": meta.get("version"),
+        "evidenceSource": evidence_source,
+        "executionEnvironment": execution_environment,
+        "executionAssumptionsVersion": execution_assumptions_version,
         "algorithm": model_type,
         "algorithmSelection": selection,
         "splits": split_meta,
