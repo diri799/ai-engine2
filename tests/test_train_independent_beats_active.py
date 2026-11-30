@@ -10,6 +10,8 @@ training itself never activates a candidate.
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 
 import joblib
@@ -20,6 +22,7 @@ from app.config import get_settings
 from app.evaluation.dataset_quality import assess_dataset_quality
 from app.independent.features import FEATURE_NAMES, FEATURE_SCHEMA
 from app.models import registry
+from training import train_independent
 from training.common import dataset_checksum
 from training.train_independent import run
 
@@ -171,6 +174,31 @@ def test_trainer_propagates_broker_demo_execution_provenance(artifact_dir: Path)
     assert report["dataset"]["executionAssumptionsVersion"] == "broker-demo-exec-1.0.0"
     assert result["executionEnvironment"] == "DEMO"
     assert result["executionAssumptionsVersion"] == "broker-demo-exec-1.0.0"
+
+
+def test_default_trainer_selects_the_newest_dataset_when_names_sort_backwards(
+    artifact_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    datasets = artifact_dir / "datasets"
+    datasets.mkdir()
+    older = datasets / "dsi-20261115120000-ffffffff.csv.gz"
+    newer = datasets / "dsi-20261115120000-00000000.csv.gz"
+    older.write_bytes(b"older")
+    newer.write_bytes(b"newer")
+    os.utime(older, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    os.utime(newer, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_001))
+    selected: list[Path] = []
+
+    monkeypatch.setattr(sys, "argv", ["train_independent"])
+    monkeypatch.setattr(
+        train_independent,
+        "run",
+        lambda path, **kwargs: selected.append(path) or {"version": "model-ind-1"},
+    )
+
+    train_independent.main()
+
+    assert selected == [newer]
 
 
 def test_required_gates_includes_beats_active_for_independent() -> None:

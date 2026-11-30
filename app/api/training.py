@@ -525,18 +525,16 @@ def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
         )
         _record(job)
         _ACTIVE = request.runId
-
-    exports_dir = get_settings().artifact_dir / "exports" / f"training-{request.runId}"
-    try:
-        worker = threading.Thread(
-            target=_execute,
-            args=(job, request, exports_dir),
-            name=f"training-{request.runId[:8]}",
-            daemon=True,
-        )
-        worker.start()
-    except Exception:
-        with _LOCK:
+        exports_dir = get_settings().artifact_dir / "exports" / f"training-{request.runId}"
+        try:
+            worker = threading.Thread(
+                target=_execute,
+                args=(job, request, exports_dir),
+                name=f"training-{request.runId[:8]}",
+                daemon=True,
+            )
+            worker.start()
+        except Exception:
             if _ACTIVE == request.runId:
                 _ACTIVE = None
             _JOBS.pop(request.runId, None)
@@ -544,7 +542,7 @@ def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
                 (_job_dir() / f"{request.runId}.json").unlink(missing_ok=True)
             except OSError as error:
                 logger.warning("could not roll back training run %s: %s", request.runId, error)
-        raise
+            raise
     return job.as_dict()
 
 

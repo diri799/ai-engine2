@@ -417,6 +417,70 @@ def test_thread_start_failure_rolls_back_the_run_reservation(
     assert not _record_file(tmp_path, "run-12345678").exists()
 
 
+def test_same_run_retry_cannot_keep_a_reservation_whose_thread_failed_to_start(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    run_id = "run-12345678"
+    start_entered = threading.Event()
+    release_start = threading.Event()
+    workers: list[object] = []
+    attempts = 0
+
+    class BrokenFirstThread:
+        def __init__(self, *, target, args, name, daemon):
+            pass
+
+        def start(self):
+            start_entered.set()
+            assert release_start.wait(timeout=5)
+            raise RuntimeError("thread start failed")
+
+    class WorkingThread:
+        def __init__(self, *, target, args, name, daemon):
+            pass
+
+        def start(self):
+            workers.append(self)
+
+    def thread_factory(**kwargs):
+        nonlocal attempts
+        attempts += 1
+        thread_type = BrokenFirstThread if attempts == 1 else WorkingThread
+        return thread_type(**kwargs)
+
+    monkeypatch.setattr(training, "threading", SimpleNamespace(Thread=thread_factory))
+    training.reconcile_interrupted_runs()
+    results: dict[str, object] = {}
+
+    def submit(name: str) -> None:
+        try:
+            results[name] = training.start_training_run(
+                training.TrainingRunRequest(**_payload(run_id))
+            )
+        except Exception as error:
+            results[name] = error
+
+    first = threading.Thread(target=submit, args=("first",))
+    retry = threading.Thread(target=submit, args=("retry",))
+    first.start()
+    assert start_entered.wait(timeout=5)
+    retry.start()
+    retry.join(timeout=0.1)
+    release_start.set()
+    first.join(timeout=5)
+    retry.join(timeout=5)
+
+    assert not first.is_alive()
+    assert not retry.is_alive()
+    assert isinstance(results["first"], RuntimeError)
+    assert isinstance(results["retry"], dict)
+    assert results["retry"]["runId"] == run_id
+    assert len(workers) == 1
+    assert training._JOBS[run_id].status == "QUEUED"
+    assert training._ACTIVE == run_id
+    assert _record_file(tmp_path, run_id).exists()
+
+
 def _fake_training(monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_build(**kwargs):
         dataset = Path(kwargs["output_dir"]) / "dsi-20261112000000.csv.gz"

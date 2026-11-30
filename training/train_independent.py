@@ -532,7 +532,7 @@ def main() -> None:
             raise SystemExit(
                 "No independent datasets found; run training.build_independent_dataset first."
             )
-        path = candidates[-1]
+        path = max(candidates, key=lambda candidate: (candidate.stat().st_mtime_ns, candidate.name))
 
     result = run(
         path,
