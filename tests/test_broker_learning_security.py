@@ -282,6 +282,37 @@ def _assert_activation_refused(
     assert registry.latest_history() == []
 
 
+@pytest.mark.parametrize("environment", ["SIMULATED", pytest.param(None, id="missing")])
+def test_activation_api_refuses_invalid_broker_environment_without_switching_models(
+    artifacts: Path, environment: str | None
+) -> None:
+    baseline = _entry("ind-security-baseline", "independent")
+    baseline["evidenceSource"] = "LIVE_PAPER_TRADE"
+    registry.upsert_model(baseline)
+    registry.set_active(baseline["version"], reason="baseline")
+    entry = _broker_entry()
+    if environment is None:
+        entry.pop("executionEnvironment")
+    else:
+        entry["executionEnvironment"] = environment
+    _register_candidate(artifacts, entry_updates=entry)
+
+    response = TestClient(app).post(
+        "/internal/models/ind-security-broker/activate",
+        headers=HEADERS,
+        json={"operator": "admin-security", "reason": "adversarial walkthrough"},
+    )
+
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert "executionEnvironment=DEMO" in detail["message"]
+    assert detail["audit"]["outcome"] == "REFUSED"
+    assert registry.active_version("independent") == "ind-security-baseline"
+    assert [item["toVersion"] for item in registry.latest_history()] == [
+        "ind-security-baseline"
+    ]
+
+
 def test_matching_broker_candidate_with_every_gate_passed_can_activate(
     artifacts: Path,
 ) -> None:
