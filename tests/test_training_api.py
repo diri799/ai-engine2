@@ -4,6 +4,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -233,6 +234,187 @@ def test_a_second_run_is_refused_while_one_is_active(
         release.set()
 
     assert _wait(client, "run-12345678")["status"] == "COMPLETED"
+
+
+@pytest.mark.parametrize(
+    ("second_run_id", "expected_second_status"),
+    [
+        ("run-87654321", 409),
+        ("run-12345678", 202),
+    ],
+    ids=["distinct-run", "same-run-retry"],
+)
+def test_concurrent_admission_reserves_exactly_one_worker(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    second_run_id: str,
+    expected_second_status: int,
+):
+    first_run_id = "run-12345678"
+    training.reconcile_interrupted_runs()
+    original_record = training._record
+    first_recording = threading.Event()
+    second_recording = threading.Event()
+    release_first = threading.Event()
+    workers: list[object] = []
+
+    class DeferredThread:
+        def __init__(self, *, target, args, name, daemon):
+            self.target = target
+            self.args = args
+            self.name = name
+            self.daemon = daemon
+
+        def start(self):
+            workers.append(self)
+
+    def gated_record(job):
+        if job.run_id == first_run_id:
+            first_recording.set()
+            assert release_first.wait(timeout=5)
+        else:
+            second_recording.set()
+        original_record(job)
+
+    monkeypatch.setattr(training, "threading", SimpleNamespace(Thread=DeferredThread))
+    monkeypatch.setattr(training, "_record", gated_record)
+    responses: list[tuple[str, int]] = []
+    errors: list[Exception] = []
+
+    def submit(run_id: str) -> None:
+        try:
+            response = client.post(
+                "/internal/v1/training/runs", json=_payload(run_id), headers=HEADERS
+            )
+            responses.append((run_id, response.status_code))
+        except Exception as error:
+            errors.append(error)
+
+    first = threading.Thread(target=submit, args=(first_run_id,))
+    second = threading.Thread(target=submit, args=(second_run_id,))
+    first.start()
+    assert first_recording.wait(timeout=5)
+    second.start()
+    second_recording.wait(timeout=1)
+    release_first.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert sorted(status for _, status in responses) == sorted([202, expected_second_status])
+    assert len(workers) == 1
+    assert list(training._JOBS) == [first_run_id]
+    assert training._ACTIVE == first_run_id
+
+
+def test_concurrent_cold_start_cannot_reload_away_an_active_run(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+):
+    first_run_id = "run-12345678"
+    second_run_id = "run-87654321"
+    original_reconcile = training.reconcile_interrupted_runs
+    first_reconcile_entered = threading.Event()
+    second_reconcile_entered = threading.Event()
+    release_first_reconcile = threading.Event()
+    release_second_reconcile = threading.Event()
+    first_worker_started = threading.Event()
+    reconcile_lock = threading.Lock()
+    reconcile_calls = 0
+    workers: list[object] = []
+
+    class DeferredThread:
+        def __init__(self, *, target, args, name, daemon):
+            pass
+
+        def start(self):
+            workers.append(self)
+            first_worker_started.set()
+
+    def gated_reconcile():
+        nonlocal reconcile_calls
+        with reconcile_lock:
+            reconcile_calls += 1
+            call = reconcile_calls
+        if call == 1:
+            first_reconcile_entered.set()
+            assert release_first_reconcile.wait(timeout=5)
+        else:
+            second_reconcile_entered.set()
+            assert release_second_reconcile.wait(timeout=5)
+        return original_reconcile()
+
+    monkeypatch.setattr(training, "reconcile_interrupted_runs", gated_reconcile)
+    monkeypatch.setattr(training, "threading", SimpleNamespace(Thread=DeferredThread))
+    responses: list[int] = []
+    errors: list[Exception] = []
+
+    def submit(run_id: str) -> None:
+        try:
+            responses.append(
+                client.post(
+                    "/internal/v1/training/runs", json=_payload(run_id), headers=HEADERS
+                ).status_code
+            )
+        except Exception as error:
+            errors.append(error)
+
+    first = threading.Thread(target=submit, args=(first_run_id,))
+    second = threading.Thread(target=submit, args=(second_run_id,))
+    first.start()
+    assert first_reconcile_entered.wait(timeout=5)
+    second.start()
+    second_reconcile_entered.wait(timeout=0.5)
+    release_first_reconcile.set()
+    assert first_worker_started.wait(timeout=5)
+    release_second_reconcile.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert errors == []
+    assert sorted(responses) == [202, 409]
+    assert len(workers) == 1
+    assert list(training._JOBS) == [first_run_id]
+    assert training._ACTIVE == first_run_id
+
+
+def test_a_completing_run_does_not_clear_another_runs_active_marker(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _fake_training(monkeypatch)
+    training.reconcile_interrupted_runs()
+    job = training.TrainingJob(run_id="run-old-000001", family="independent")
+    request = training.TrainingRunRequest(**_payload(job.run_id))
+    training._ACTIVE = "run-new-000001"
+
+    training._execute(job, request, tmp_path / "exports" / f"training-{job.run_id}")
+
+    assert job.status == "COMPLETED"
+    assert training._ACTIVE == "run-new-000001"
+
+
+def test_thread_start_failure_rolls_back_the_run_reservation(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    class BrokenThread:
+        def __init__(self, *, target, args, name, daemon):
+            pass
+
+        def start(self):
+            raise RuntimeError("thread start failed")
+
+    monkeypatch.setattr(training, "threading", SimpleNamespace(Thread=BrokenThread))
+    training.reconcile_interrupted_runs()
+
+    with pytest.raises(RuntimeError, match="thread start failed"):
+        training.start_training_run(training.TrainingRunRequest(**_payload()))
+
+    assert training._JOBS == {}
+    assert training._ACTIVE is None
+    assert not _record_file(tmp_path, "run-12345678").exists()
 
 
 def _fake_training(monkeypatch: pytest.MonkeyPatch) -> None:

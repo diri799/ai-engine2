@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -247,11 +248,11 @@ def build(
 
     dataset = pd.DataFrame(rows).sort_values("signalTime").reset_index(drop=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-    version = f"dsi-{stamp}"
+    version = f"dsi-{stamp}-{uuid.uuid4().hex}"
     output_dir.mkdir(parents=True, exist_ok=True)
     path = output_dir / f"{version}.csv.gz"
     # mtime=0 and no embedded filename keep identical datasets byte-identical.
-    with path.open("wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, filename="") as handle:
+    with path.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, filename="") as handle:
         handle.write(dataset.to_csv(index=False).encode("utf-8"))
 
     label_counts = {str(k): int(v) for k, v in dataset["label"].value_counts().items()}
@@ -312,7 +313,9 @@ def build(
         "composition": _composition(dataset),
         "featureAudit": quality["featureAudit"],
     }
-    (output_dir / f"{version}.meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    meta_path = output_dir / f"{version}.meta.json"
+    with meta_path.open("x", encoding="utf-8") as handle:
+        json.dump(meta, handle, indent=2)
     registry.upsert_dataset({
         "version": version,
         "path": meta["path"],

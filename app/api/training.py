@@ -276,8 +276,9 @@ def reconcile_interrupted_runs() -> int:
 
 
 def _ensure_loaded() -> None:
-    if _LOADED_DIR != str(_job_dir()):
-        reconcile_interrupted_runs()
+    with _LOCK:
+        if _LOADED_DIR != str(_job_dir()):
+            reconcile_interrupted_runs()
 
 
 def _record(job: TrainingJob) -> None:
@@ -327,6 +328,7 @@ def _write_observations(request: TrainingRunRequest, directory: Path) -> int:
 
 
 def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -> None:
+    global _ACTIVE
     settings = get_settings()
     try:
         job.status = "BUILDING"
@@ -466,8 +468,9 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
         logger.exception("training run %s failed", job.run_id)
     finally:
         shutil.rmtree(exports_dir, ignore_errors=True)
-        _set_active(None)
         with _LOCK:
+            if _ACTIVE == job.run_id:
+                _ACTIVE = None
             if job.completed_at is None:
                 job.completed_at = _now()
             try:
@@ -483,6 +486,7 @@ def _execute(job: TrainingJob, request: TrainingRunRequest, exports_dir: Path) -
     status_code=202,
 )
 def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
+    global _ACTIVE
     if request.source in {"live_paper", "broker_demo"}:
         _validate_observation_request(request)
         if len(request.observations) > MAX_OBSERVATIONS:
@@ -503,35 +507,44 @@ def start_training_run(request: TrainingRunRequest) -> dict[str, Any]:
     _ensure_loaded()
     with _LOCK:
         existing = _JOBS.get(request.runId)
-    if existing is not None:
-        # Idempotent: a retried request must not start a second run.
-        return existing.as_dict()
-    with _LOCK:
-        active = _ACTIVE
-    if active is not None:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Training run {active} is already in progress",
-        )
+        if existing is not None:
+            # Idempotent: a retried request must not start a second run.
+            return existing.as_dict()
+        if _ACTIVE is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Training run {_ACTIVE} is already in progress",
+            )
 
-    job = TrainingJob(
-        run_id=request.runId,
-        family=request.family,
-        series_count=len(request.series),
-        candle_count=total,
-        stage="Queued",
-    )
-    _record(job)
-    _set_active(request.runId)
+        job = TrainingJob(
+            run_id=request.runId,
+            family=request.family,
+            series_count=len(request.series),
+            candle_count=total,
+            stage="Queued",
+        )
+        _record(job)
+        _ACTIVE = request.runId
 
     exports_dir = get_settings().artifact_dir / "exports" / f"training-{request.runId}"
-    worker = threading.Thread(
-        target=_execute,
-        args=(job, request, exports_dir),
-        name=f"training-{request.runId[:8]}",
-        daemon=True,
-    )
-    worker.start()
+    try:
+        worker = threading.Thread(
+            target=_execute,
+            args=(job, request, exports_dir),
+            name=f"training-{request.runId[:8]}",
+            daemon=True,
+        )
+        worker.start()
+    except Exception:
+        with _LOCK:
+            if _ACTIVE == request.runId:
+                _ACTIVE = None
+            _JOBS.pop(request.runId, None)
+            try:
+                (_job_dir() / f"{request.runId}.json").unlink(missing_ok=True)
+            except OSError as error:
+                logger.warning("could not roll back training run %s: %s", request.runId, error)
+        raise
     return job.as_dict()
 
 

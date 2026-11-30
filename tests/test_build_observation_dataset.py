@@ -208,6 +208,70 @@ def test_repeated_builds_produce_byte_identical_gzip(tmp_path, monkeypatch, brok
     assert _read_meta(second)["checksum"] == _read_meta(first)["checksum"]
 
 
+def test_frozen_clock_cross_source_builds_keep_distinct_datasets(tmp_path, monkeypatch):
+    class FixedDateTime:
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 11, 15, tzinfo=tz)
+
+    monkeypatch.setattr(build_observation_dataset, "datetime", FixedDateTime)
+    paper_exports = _write_batch(tmp_path / "paper", _many(80), version=LIVE_PAPER_VERSION)
+    broker_exports = _write_batch(
+        tmp_path / "broker", _broker_rows(), version=BROKER_VERSION
+    )
+    output_dir = tmp_path / "datasets"
+
+    paper_path = _build(paper_exports, output_dir, broker=False)
+    paper_bytes = paper_path.read_bytes()
+    paper_meta = _read_meta(paper_path)
+    broker_path = _build(broker_exports, output_dir, broker=True)
+
+    assert broker_path != paper_path
+    assert paper_path.read_bytes() == paper_bytes
+    assert _read_meta(paper_path) == paper_meta
+    paper_version = paper_path.name[:-len(".csv.gz")]
+    broker_version = broker_path.name[:-len(".csv.gz")]
+    registered = {entry["version"]: entry for entry in registry.load()["datasets"]}
+    assert set(registered) == {paper_version, broker_version}
+    assert registered[paper_version]["evidenceSource"] == "LIVE_PAPER_TRADE"
+    assert registered[paper_version]["executionEnvironment"] is None
+    assert registered[broker_version]["evidenceSource"] == "BROKER_DEMO_TRADE"
+    assert registered[broker_version]["executionEnvironment"] == "DEMO"
+
+
+def test_dataset_path_collision_fails_without_overwriting(tmp_path, monkeypatch):
+    class FixedDateTime:
+        @staticmethod
+        def now(tz):
+            return datetime(2026, 11, 15, tzinfo=tz)
+
+    monkeypatch.setattr(build_observation_dataset, "datetime", FixedDateTime)
+    monkeypatch.setattr(
+        build_observation_dataset,
+        "uuid",
+        SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed")),
+        raising=False,
+    )
+    paper_exports = _write_batch(tmp_path / "paper", _many(80), version=LIVE_PAPER_VERSION)
+    broker_exports = _write_batch(
+        tmp_path / "broker", _broker_rows(), version=BROKER_VERSION
+    )
+    output_dir = tmp_path / "datasets"
+    paper_path = _build(paper_exports, output_dir, broker=False)
+    paper_bytes = paper_path.read_bytes()
+    paper_meta = _read_meta(paper_path)
+
+    with pytest.raises(FileExistsError):
+        _build(broker_exports, output_dir, broker=True)
+
+    assert paper_path.read_bytes() == paper_bytes
+    assert _read_meta(paper_path) == paper_meta
+    registered = registry.load()["datasets"]
+    assert len(registered) == 1
+    assert registered[0]["version"] == paper_meta["version"]
+    assert registered[0]["evidenceSource"] == "LIVE_PAPER_TRADE"
+
+
 @pytest.mark.parametrize("broker", [False, True], ids=["live-paper", "broker-demo"])
 def test_duplicate_selection_is_stable_across_batch_and_row_order(tmp_path, broker):
     rows = _broker_rows() if broker else _many(80)
