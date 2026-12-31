@@ -75,6 +75,60 @@ def test_summary_separates_sources_and_excludes_breakeven_from_hit_rate():
     summary = executed.summarise_trades(records)
     assert (summary["wins"], summary["losses"], summary["breakeven"]) == (1, 1, 1)
     assert summary["winRate"] == 0.5
-    assert summary["bySource"] == {"AUTO_TRACKED": 2, "MANUAL": 1}
+    assert summary["bySource"] == {"AUTO_TRACKED": 2, "MANUAL": 1, "BROKER_DEMO": 0}
     assert summary["byPair"][0]["key"] == "EUR/USD"
     assert summary["byPair"][0]["sample"] == 3
+
+
+def test_broker_demo_trade_requires_and_preserves_clean_provenance(store: Path):
+    broker = _trade(
+        "broker-1",
+        source="BROKER_DEMO",
+        evidenceSource="BROKER_DEMO_TRADE",
+        executionEnvironment="DEMO",
+        outcome="LOSS",
+        outcomeStatus="STOP_REACHED",
+        realizedR=-1.0,
+        fingerprint="fp-broker",
+    )
+    parsed = executed.parse_trade(broker)
+    assert parsed.evidence_source == "BROKER_DEMO_TRADE"
+    assert parsed.execution_environment == "DEMO"
+    assert parsed.as_dict()["evidenceSource"] == "BROKER_DEMO_TRADE"
+    assert parsed.as_dict()["executionEnvironment"] == "DEMO"
+
+    result = executed.ingest_trades([broker], directory=store)
+    assert (result["ingested"], result["rejected"]) == (1, 0)
+    stored = executed.load_trades(store)["broker-1"]
+    assert stored.source == "BROKER_DEMO"
+    assert stored.evidence_source == "BROKER_DEMO_TRADE"
+    assert stored.execution_environment == "DEMO"
+    summary = executed.summarise_trades([stored])
+    assert summary["bySource"] == {"AUTO_TRACKED": 0, "MANUAL": 0, "BROKER_DEMO": 1}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"evidenceSource": None, "executionEnvironment": None},
+        {"evidenceSource": "LIVE_PAPER_TRADE", "executionEnvironment": "DEMO"},
+        {"evidenceSource": "BROKER_DEMO_TRADE", "executionEnvironment": "SIMULATED"},
+        {"evidenceSource": "BROKER_DEMO_TRADE"},
+        {"executionEnvironment": "DEMO"},
+    ],
+)
+def test_broker_demo_trade_rejects_missing_or_mismatched_provenance(overrides):
+    payload = _trade("broker-bad", source="BROKER_DEMO", **overrides)
+    with pytest.raises(ValueError):
+        executed.parse_trade(payload)
+
+
+def test_non_broker_source_rejects_broker_provenance():
+    payload = _trade(
+        "journal-bad",
+        source="MANUAL",
+        evidenceSource="BROKER_DEMO_TRADE",
+        executionEnvironment="DEMO",
+    )
+    with pytest.raises(ValueError):
+        executed.parse_trade(payload)

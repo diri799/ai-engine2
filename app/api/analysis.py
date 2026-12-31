@@ -7,11 +7,12 @@ from an unauthenticated caller.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import logging
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException
+from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel
 
 from app.config import FEATURE_SCHEMA_VERSION, get_settings
@@ -21,6 +22,7 @@ from app.features.feature_builder import FEATURE_NAMES as TECHNIQUE_FEATURE_NAME
 from app.independent.features import feature_schema as independent_feature_schema
 from app.models import promotion_audit, registry
 from app.models.inference import model_service
+from app.models.state_store import safe_artifact_path
 from app.strategies.pipeline import run_analysis
 
 
@@ -73,6 +75,46 @@ def analyze(request: AnalysisRequest) -> AnalysisResponse:
 )
 def list_models() -> ModelRegistryResponse:
     return ModelRegistryResponse(**registry.snapshot())
+
+
+@router.get(
+    "/internal/v1/state/registry",
+    dependencies=[Depends(require_service_token)],
+    tags=["models"],
+)
+def export_registry_state() -> dict[str, object]:
+    """Raw registry for durable snapshotting; includes history and failures."""
+    return registry.load()
+
+
+@router.get(
+    "/internal/v1/models/{version}/artifact",
+    dependencies=[Depends(require_service_token)],
+    tags=["models"],
+)
+def export_model_artifact(version: str) -> Response:
+    entry = registry.find_model(version)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"Unknown model version {version}")
+    relative = safe_artifact_path(entry.get("artifactPath"))
+    if relative is None:
+        raise HTTPException(status_code=400, detail="Invalid model artifact path")
+    root = get_settings().artifact_dir.resolve()
+    models_root = (root / "models").resolve()
+    target = (root / relative).resolve()
+    try:
+        target.relative_to(models_root)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail="Invalid model artifact path") from error
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail=f"Artifact for model {version} not found")
+    data = target.read_bytes()
+    headers = {
+        "x-artifact-sha256": hashlib.sha256(data).hexdigest(),
+        "x-artifact-path": relative,
+        "x-artifact-size": str(len(data)),
+    }
+    return Response(content=data, media_type="application/octet-stream", headers=headers)
 
 
 @router.get("/internal/v1/model/info", dependencies=[Depends(require_service_token)], tags=["models"])

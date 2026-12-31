@@ -24,7 +24,7 @@ from app.independent.thresholds import (
 )
 
 TRADE_OUTCOMES = ("WIN", "LOSS", "BREAKEVEN")
-TRADE_SOURCES = ("AUTO_TRACKED", "MANUAL")
+TRADE_SOURCES = ("AUTO_TRACKED", "MANUAL", "BROKER_DEMO")
 MAX_TRADES = 5000
 
 
@@ -44,9 +44,11 @@ class ExecutedTrade:
     opened_at: str | None
     closed_at: str | None
     fingerprint: str
+    evidence_source: str | None = None
+    execution_environment: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "tradeId": self.trade_id,
             "predictionId": self.prediction_id,
             "signalId": self.signal_id,
@@ -62,6 +64,11 @@ class ExecutedTrade:
             "closedAt": self.closed_at,
             "fingerprint": self.fingerprint,
         }
+        if self.evidence_source is not None:
+            payload["evidenceSource"] = self.evidence_source
+        if self.execution_environment is not None:
+            payload["executionEnvironment"] = self.execution_environment
+        return payload
 
 
 def _optional_str(value: Any) -> str | None:
@@ -83,6 +90,23 @@ def parse_trade(payload: dict[str, Any]) -> ExecutedTrade:
     source = str(payload.get("source") or "").strip().upper()
     if source not in TRADE_SOURCES:
         raise ValueError(f"unsupported trade source {source!r}")
+    evidence_source = _optional_str(payload.get("evidenceSource"))
+    execution_environment = _optional_str(payload.get("executionEnvironment"))
+    evidence_source = evidence_source.upper() if evidence_source else None
+    execution_environment = (
+        execution_environment.upper() if execution_environment else None
+    )
+    if source == "BROKER_DEMO":
+        if (
+            evidence_source != "BROKER_DEMO_TRADE"
+            or execution_environment != "DEMO"
+        ):
+            raise ValueError(
+                "BROKER_DEMO trades require evidenceSource=BROKER_DEMO_TRADE "
+                "and executionEnvironment=DEMO"
+            )
+    elif evidence_source is not None or execution_environment is not None:
+        raise ValueError("broker execution provenance is only valid for BROKER_DEMO trades")
     direction = str(payload.get("direction") or "").strip().upper()
     if direction not in {"BUY", "SELL"}:
         raise ValueError(f"unsupported trade direction {direction!r}")
@@ -114,6 +138,8 @@ def parse_trade(payload: dict[str, Any]) -> ExecutedTrade:
         opened_at=_optional_str(payload.get("openedAt")),
         closed_at=_optional_str(payload.get("closedAt")),
         fingerprint=fingerprint,
+        evidence_source=evidence_source,
+        execution_environment=execution_environment,
     )
 
 
@@ -287,7 +313,7 @@ def trade_block_candidates(
                         "key": key,
                         "source": "EXECUTED_TRADE",
                         "summary": (
-                            f"{key}: journal trades are weak over {stat['scored']} closed "
+                            f"{key}: recorded trades are weak over {stat['scored']} closed "
                             f"trades, but verified outcomes show "
                             f"{verified.get('wins')}W/{verified.get('losses')}L. "
                             "Policy left unchanged."
@@ -318,7 +344,7 @@ def derive_trade_insights(
                 continue
             summary_text = (
                 f"{stat['key']} closed {stat['wins']}W/{stat['losses']}L "
-                f"({stat['winRate']:.0%}) across {stat['scored']} journal trades."
+                f"({stat['winRate']:.0%}) across {stat['scored']} recorded trades."
             )
             insights.append(
                 {
@@ -329,8 +355,8 @@ def derive_trade_insights(
                     "source": "EXECUTED_TRADE",
                     "summary": summary_text,
                     "description": (
-                        f"{summary_text} Based on {stat['scored']} decisive journal "
-                        f"trades out of {stat['sample']} recorded trades. Journal "
+                        f"{summary_text} Based on {stat['scored']} decisive recorded "
+                        f"trades out of {stat['sample']} recorded trades. Recorded "
                         "trades are a separate evidence family; they may only "
                         "reinforce a withhold and never change a prediction."
                     ),

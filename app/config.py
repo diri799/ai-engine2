@@ -75,6 +75,7 @@ class Settings:
     log_level: str
     artifact_dir: Path
     service_token: str
+    backend_url: str | None
     max_candles_per_timeframe: int
     max_request_bytes: int
     data_stale_after_minutes: int
@@ -106,6 +107,7 @@ def get_settings() -> Settings:
         log_level=os.getenv("LOG_LEVEL", "info"),
         artifact_dir=artifact_dir,
         service_token=os.getenv("SERVICE_TOKEN", ""),
+        backend_url=(os.getenv("BACKEND_URL") or "").strip().rstrip("/") or None,
         max_candles_per_timeframe=int(os.getenv("MAX_CANDLES_PER_TIMEFRAME", "5000")),
         max_request_bytes=int(os.getenv("MAX_REQUEST_BYTES", "4000000")),
         data_stale_after_minutes=int(os.getenv("DATA_STALE_AFTER_MINUTES", "90")),

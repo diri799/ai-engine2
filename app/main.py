@@ -22,6 +22,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from app.api import analysis, health, independent, training
 from app.config import ENGINE_VERSION, get_settings
 from app.models.inference import model_service
+from app.models.state_store import restore_model_state
 
 logging.basicConfig(
     level=getattr(logging, get_settings().log_level.upper(), logging.INFO),
@@ -61,6 +62,14 @@ async def lifespan(_: FastAPI):
             "%d training run(s) were interrupted by a restart and recorded as failed",
             interrupted,
         )
+    restore = restore_model_state()
+    if restore.get("status") == "restored":
+        logger.info(
+            "restored model state from backend snapshot (%s artifact(s))",
+            restore.get("artifacts", 0),
+        )
+    elif restore.get("status") == "failed":
+        logger.warning("model state restore failed: %s", restore.get("error"))
     model_service.load()
     status = model_service.status()
     if status.get("error"):

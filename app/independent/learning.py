@@ -830,7 +830,7 @@ def next_policy(
                 "confidence": None,
                 "actionable": True,
                 "reason": (
-                    f"{key} produced weak results across journal trades; "
+                    f"{key} produced weak results across recorded trades; "
                     "verified evidence was insufficient to contradict them."
                 ),
                 "source": "EXECUTED_TRADE",
@@ -857,7 +857,7 @@ def next_policy(
                 "confidence": None,
                 "actionable": True,
                 "reason": (
-                    f"{key} produced weak results across journal trades; "
+                    f"{key} produced weak results across recorded trades; "
                     "verified evidence was insufficient to contradict them."
                 ),
                 "source": "EXECUTED_TRADE",
